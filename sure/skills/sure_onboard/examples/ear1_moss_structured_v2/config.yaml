@@ -1,0 +1,32 @@
+device: cuda:0
+model:
+  attn_implementation: sdpa
+  dtype: bfloat16
+  name: ear1-moss-structured-v2
+  path: .runtime/moss-transcribe-diarize-10304d92
+  task: sa_asr
+model_id: OpenMOSS-Team/MOSS-Transcribe-Diarize
+model_name: ear1-moss-structured-v2
+package: none
+runtime:
+  python: .venv/bin/python
+  python_version: 3.12.15
+server:
+  command:
+  - python
+  - server.py
+  env:
+    HF_HUB_OFFLINE: '1'
+    MODEL_PATH: .runtime/moss-transcribe-diarize-10304d92
+  protocol: jsonl
+  timeout: 1800
+  startup_timeout_sec: 1500
+task: sa_asr
+tools:
+- input_schema:
+    properties:
+      audio_path:
+        description: Path to a WAV/FLAC audio file
+        type: string
+    type: object
+  name: sa_asr
