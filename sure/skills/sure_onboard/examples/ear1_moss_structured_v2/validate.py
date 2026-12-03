@@ -4,9 +4,9 @@
 Stages: import, load, infer, contract. The sealed Model Python is selected by
 the gate (cwd .venv rewrite); the checkpoint is addressed through MODEL_PATH.
 """
+import argparse
 import json
 import os
-import sys
 from pathlib import Path
 
 MODEL_DIR = Path(__file__).resolve().parent
@@ -16,7 +16,13 @@ SAMPLE_OUT = os.environ.get("SAMPLE_OUTPUT_PATH")
 
 
 def main() -> int:
-    stage = sys.argv[1] if len(sys.argv) > 1 else "all"
+    parser = argparse.ArgumentParser(description=__doc__)
+    stages = ("import", "load", "infer", "contract", "all")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--stage", choices=stages, help="validation stage (default: all)")
+    selection.add_argument("positional_stage", nargs="?", choices=stages, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    stage = args.stage or args.positional_stage or "all"
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     os.environ["MODEL_PATH"] = WEIGHTS
     if stage == "import":
