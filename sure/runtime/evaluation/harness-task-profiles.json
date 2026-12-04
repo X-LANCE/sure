@@ -38,6 +38,17 @@
       "primary_field": "sources"
     }
   },
+		"full_duplex": {
+			"engine_task": "full_duplex",
+			"default_language": "any",
+			"fixture_root": "fixtures/tasks/full_duplex/full_duplex_smoke",
+			"evaluation_bridge": "full_duplex_jsonl",
+			"tool_name": "evaluate_duplex_timing",
+			"io_contract": {
+				"input_type": "timeline_jsonl",
+				"primary_field": "system_segments"
+			}
+		},
 		"lid": {
 			"engine_task": "lid",
 			"default_language": "any",
@@ -45,6 +56,19 @@
 			"evaluation_bridge": "text_pair",
 			"tool_name": "identify_language",
 			"io_contract": { "input_type": "audio_path", "primary_field": "label" }
+		},
+		"mer": {
+			"engine_task": "mer",
+			"default_language": "any",
+			"fixture_root": "fixtures/tasks/mer/mer_smoke",
+			"evaluation_bridge": "mer_jsonl",
+			"tool_name": "predict_music_emotion",
+			"io_contract": {
+				"input_type": "audio_path",
+				"primary_field": "valence",
+				"required_fields": ["valence", "arousal"],
+				"nonempty_fields": ["valence", "arousal"]
+			}
 		},
 		"gr": {
 			"engine_task": "classification",

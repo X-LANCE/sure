@@ -135,6 +135,19 @@ TASK_KEYWORDS: dict[str, tuple[str, ...]] = {
     "sv": ("speaker verification", "speaker-verification", "speaker embedding"),
     "tse": ("target speaker extraction", "target-speaker-extraction", "speaker extraction"),
     "vad": ("voice activity detection", "voice-activity-detection", "vad"),
+    "mer": (
+        "music emotion recognition",
+        "music-emotion-recognition",
+        "music emotion",
+        "valence-arousal",
+        "pmemo",
+    ),
+    "full_duplex": (
+        "full duplex",
+        "full-duplex",
+        "duplex dialogue",
+        "fd-bench",
+    ),
 }
 
 

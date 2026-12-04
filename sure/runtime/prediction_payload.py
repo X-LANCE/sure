@@ -225,12 +225,38 @@ def normalize_prediction_payload(payload: Any, *, task: str) -> tuple[str, dict[
             if not isinstance(prediction.get(field), list):
                 raise ValueError(f"DOA prediction must provide a {field} array")
             return json_line(prediction), prediction
+        if task_name == "FULL_DUPLEX":
+            field = str(task_profile(task)["io_contract"]["primary_field"])
+            if not isinstance(prediction.get(field), list):
+                raise ValueError(f"FULL_DUPLEX prediction must provide a {field} array")
+            return json_line(prediction), prediction
+        if task_name == "MER":
+            normalized: dict[str, Any] = {}
+            for axis in ("valence", "arousal"):
+                value = prediction.get(axis) if axis in prediction else payload.get(axis)
+                if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"MER prediction must provide finite numeric {axis}")
+                numeric = float(value)
+                if not math.isfinite(numeric):
+                    raise ValueError(f"MER prediction must provide finite numeric {axis}")
+                normalized[axis] = numeric
+            music_id = prediction.get("music_id", payload.get("music_id"))
+            if music_id is not None and str(music_id).strip():
+                normalized["music_id"] = str(music_id).strip()
+            frame_time = prediction.get("frame_time", payload.get("frame_time"))
+            if frame_time is not None:
+                if isinstance(frame_time, bool) or not isinstance(frame_time, (int, float)) or not math.isfinite(float(frame_time)):
+                    raise ValueError("MER frame_time must be a finite number when present")
+                normalized["frame_time"] = float(frame_time)
+            return json_line(normalized, sort_keys=True, separators=(",", ":")), normalized
         normalized_value = single_line_text(payload.get("text", ""))
         return normalized_value, {"text": normalized_value}
 
-    if task_name in {"SV", "DOA"}:
+    if task_name in {"SV", "DOA", "FULL_DUPLEX"}:
         field = str(task_profile(task)["io_contract"]["primary_field"])
         raise ValueError(f"{task_name} prediction must be a JSON object with {field}")
+    if task_name == "MER":
+        raise ValueError("MER prediction must be a JSON object with valence and arousal")
     if task_name == "RIR":
         value = path_text(payload, field="rir_path")
         return value, {"rir_path": value, "prediction_rir": value}

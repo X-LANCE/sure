@@ -479,6 +479,59 @@ class GateTests(unittest.TestCase):
             self.assertTrue((model_dir / "model_wrapper_mcp_server.py").is_file())
             self.assertTrue(evidence["steps"]["tools_call"]["output_nonempty"])
 
+    def test_full_duplex_audio_free_fixture_supplies_timeline_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "model"
+            run_dir = root / "run"
+            artifacts = run_dir / "artifacts"
+            model_dir.mkdir()
+            artifacts.mkdir(parents=True)
+            (artifacts / "model_input_resolved.json").write_text(
+                json.dumps(
+                    {
+                        "model_id": "demo/full-duplex",
+                        "model_name": "demo__full-duplex",
+                        "model_dir": str(model_dir),
+                        "task_type": "full_duplex",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest_path = artifacts / "fixture_manifest.json"
+            prepared = subprocess.run(
+                [
+                    sys.executable,
+                    str(HERE / "prepare_fixture.py"),
+                    "--run-dir",
+                    str(run_dir),
+                    "--produces",
+                    str(manifest_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            arguments = run_validate.smoke_arguments(
+                run_dir,
+                {
+                    "type": "object",
+                    "required": ["timeline_jsonl", "user_segments", "duration"],
+                    "properties": {
+                        "timeline_jsonl": {"type": "string"},
+                        "user_segments": {"type": "array"},
+                        "duration": {"type": "number"},
+                    },
+                },
+            )
+            self.assertNotIn("audio_path", arguments)
+            self.assertTrue(Path(arguments["timeline_jsonl"]).is_file())
+            self.assertEqual(arguments["duration"], 10.0)
+            self.assertEqual(
+                arguments["user_segments"],
+                [{"id": "u1", "start": 1.0, "end": 3.0}, {"id": "u2", "start": 6.0, "end": 8.0}],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

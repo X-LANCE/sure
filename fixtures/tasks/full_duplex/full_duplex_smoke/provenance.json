@@ -1,0 +1,45 @@
+{
+  "schema": "sure.fixture_provenance.v2",
+  "task": "full_duplex",
+  "dataset": {
+    "repository": "X-LANCE/sure",
+    "revision": "synthetic FULL_DUPLEX smoke fixture",
+    "configuration": "full_duplex_smoke",
+    "split": "test",
+    "license": "MIT",
+    "license_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/LICENSE",
+    "source_url": "https://github.com/X-LANCE/sure/tree/harness-tui-agent/fixtures/tasks/full_duplex/full_duplex_smoke",
+    "citation_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/fixtures/tasks/full_duplex/README.md",
+    "source_id": "sure_full_duplex_smoke",
+    "metadata_sha256": "ea7b8e2ae72d3f74d053ba43fe16e4ecfa87dc8e7bb252126807403943c4163e",
+    "metadata_hash_basis": "canonical selected key/task/annotation projection"
+  },
+  "selection": {
+    "rule": "deterministic smoke subset with task-native labels and at most five inference samples",
+    "sample_ids": [
+      "full_duplex_smoke_001"
+    ]
+  },
+  "annotations": {
+    "source": "dataset metadata or deterministic fixture transform",
+    "ground_truth_path": "gt.jsonl",
+    "ground_truth_sha256": "9c25628a16187e58a01d4f3d1efde6504ae22b3533fa8efebfde9e51e5299cbc"
+  },
+  "transforms": [
+    {
+      "id": "source_media_copy",
+      "command": "copy source media bytes without modification; verify SHA-256"
+    }
+  ],
+  "files": [
+    {
+      "path": "gt.jsonl",
+      "roles": [
+        "ground_truth"
+      ],
+      "sha256": "9c25628a16187e58a01d4f3d1efde6504ae22b3533fa8efebfde9e51e5299cbc",
+      "source_sha256": "9c25628a16187e58a01d4f3d1efde6504ae22b3533fa8efebfde9e51e5299cbc",
+      "transform_id": "source_media_copy"
+    }
+  ]
+}

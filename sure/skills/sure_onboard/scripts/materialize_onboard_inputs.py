@@ -265,6 +265,10 @@ def task_playbooks_for(task_type: str) -> list[str]:
         return ["references/task_playbooks/TTA.md"]
     if task == "doa":
         return ["references/task_playbooks/DOA.md"]
+    if task == "full_duplex":
+        return ["references/task_playbooks/FULL_DUPLEX.md"]
+    if task == "mer":
+        return ["references/task_playbooks/MER.md"]
     return []
 
 

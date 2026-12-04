@@ -29,12 +29,21 @@ DOA_FRAME = {
     "num_channels": 2, "coordinate_system": "array_local_spherical", "angle_unit": "degree",
     "sources": [],
 }
+FULL_DUPLEX_ROW = {
+    "schema_version": 1,
+    "key": "case-A",
+    "time_unit": "seconds",
+    "time_origin": "conversation_start",
+    "system_segments": [{"id": "a1", "start": 2.75, "end": 6.25}],
+}
+MER_ROW = {"valence": 0.72, "arousal": 0.65}
 DIARIZATION = [{"start": 0.0, "end": 1.0, "speaker": "speaker-1"}]
 TRANSCRIPTION = [{"start": 0.0, "end": 1.0, "speaker": "speaker-1", "text": "hello"}]
 TASK_CASES = {
     "asr": ({"text": "hello\nworld"}, "hello world", {"text": "hello world"}),
     "classification": ({"label": 0}, "0", {"label": "0"}),
     "doa": (DOA_FRAME, DOA_FRAME, DOA_FRAME),
+    "full_duplex": (FULL_DUPLEX_ROW, FULL_DUPLEX_ROW, FULL_DUPLEX_ROW),
     "gr": ({"label": 0}, "0", {"label": "0"}),
     "kws": (
         {"detected": False, "keyword": None, "score": 0},
@@ -42,6 +51,7 @@ TASK_CASES = {
         {"detected": False, "keyword": None, "score": 0.0},
     ),
     "lid": ({"label": "en"}, "en", {"label": "en", "language": "en"}),
+    "mer": (MER_ROW, MER_ROW, MER_ROW),
     "rir": ({"rir_path": "prediction.wav"}, "prediction.wav", {"rir_path": "prediction.wav", "prediction_rir": "prediction.wav"}),
     "s2tt": ({"translation": "translated text"}, "translated text", {"translation": "translated text", "text": "translated text"}),
     "sa_asr": ({"segments": TRANSCRIPTION}, TRANSCRIPTION, {"segments": TRANSCRIPTION}),
@@ -257,6 +267,37 @@ class AsrPayloadNormalizationTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 with self.assertRaisesRegex(ValueError, "DOA.*sources"):
                     gp._normalize_prediction_payload(payload, task="DOA")
+
+    def test_mer_requires_finite_numeric_valence_and_arousal(self) -> None:
+        projection, prediction = gp._normalize_prediction_payload(
+            {"music_id": "1", "frame_time": 15.5, "valence": 0, "arousal": 0.5},
+            task="MER",
+        )
+        self.assertEqual(
+            json.loads(projection),
+            {"arousal": 0.5, "frame_time": 15.5, "music_id": "1", "valence": 0.0},
+        )
+        self.assertEqual(
+            prediction,
+            {"arousal": 0.5, "frame_time": 15.5, "music_id": "1", "valence": 0.0},
+        )
+        for payload in (
+            {"valence": 0.5},
+            {"valence": True, "arousal": 0.5},
+            {"valence": float("nan"), "arousal": 0.5},
+            {"valence": 0.5, "arousal": float("inf")},
+            {"valence": 0.5, "arousal": 0.5, "frame_time": True},
+            "0.5",
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ValueError, "MER"):
+                    gp._normalize_prediction_payload(payload, task="MER")
+
+    def test_full_duplex_requires_an_explicit_system_segments_array(self) -> None:
+        for payload in ({"ok": True}, {"system_segments": "none"}, "none"):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ValueError, "FULL_DUPLEX.*system_segments"):
+                    gp._normalize_prediction_payload(payload, task="FULL_DUPLEX")
 
     def test_snapshot_writer_keeps_text_and_jsonl_on_the_same_line(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

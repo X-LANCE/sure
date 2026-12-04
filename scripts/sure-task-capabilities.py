@@ -33,6 +33,8 @@ BRIDGE_REQUIRED_ROLES = {
     "sure_json": {"reference_jsonl", "sample_output"},
     "sv_trials": {"sample_output", "trial_manifest"},
     "doa_jsonl": {"reference_jsonl", "sample_output"},
+    "full_duplex_jsonl": {"reference_jsonl", "sample_output"},
+    "mer_jsonl": {"reference_jsonl", "sample_output"},
 }
 AUDIO_SAMPLE_ENGINE_TASKS = {"rir", "se", "tse", "tta", "tts", "vc"}
 

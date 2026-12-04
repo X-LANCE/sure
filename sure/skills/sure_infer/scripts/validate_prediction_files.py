@@ -170,6 +170,25 @@ def _valid_kws_prediction(prediction: dict[str, Any]) -> bool:
     return isinstance(prediction.get("events", []), list)
 
 
+def _sample_task(row: dict[str, Any], sample: dict[str, Any]) -> str:
+    explicit = str(row.get("task") or sample.get("task") or "").strip()
+    if explicit:
+        return normalize_task(explicit)
+    if "user_segments" in sample and "schema_version" in sample:
+        return "full_duplex"
+    if "valence" in sample and "arousal" in sample:
+        return "mer"
+    return ""
+
+
+def _finite_numeric(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def _task_contract_violations(
     samples: list[dict[str, Any]],
     structured: dict[str, dict[str, Any]],
@@ -181,11 +200,19 @@ def _task_contract_violations(
     sample_by_key = {str(sample.get("key", "")): sample for sample in samples}
     for key, row in structured.items():
         sample = sample_by_key.get(key, {})
-        task = normalize_task(str(row.get("task") or sample.get("task") or ""))
+        task = _sample_task(row, sample)
         prediction = row.get("prediction") if isinstance(row.get("prediction"), dict) else {}
         normalized = str(row.get("normalized_prediction") or "")
         if task == "kws":
             if not _valid_kws_reference(sample) or not _valid_kws_prediction(prediction):
+                violations.append(key)
+            continue
+        if task == "mer":
+            if not (_finite_numeric(prediction.get("valence")) and _finite_numeric(prediction.get("arousal"))):
+                violations.append(key)
+            continue
+        if task == "full_duplex":
+            if not isinstance(prediction.get("system_segments"), list):
                 violations.append(key)
             continue
         try:
@@ -247,7 +274,7 @@ def _text_prediction_contract_violations(
         if key not in predictions or predictions[key].strip():
             continue
         try:
-            empty_is_scoreable = allows_empty_prediction(str(sample.get("task") or ""))
+            empty_is_scoreable = allows_empty_prediction(_sample_task({}, sample))
         except ValueError:
             violations.append(key)
             continue

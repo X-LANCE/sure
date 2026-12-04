@@ -279,7 +279,7 @@ def _model_task(model_cfg: dict[str, Any]) -> str:
 
 
 def _effective_generation_task(sample_task: str, model_cfg: dict[str, Any], metrics: list[str]) -> str:
-    task = _normalize_task(sample_task) or "ASR"
+    task = _normalize_task(sample_task) or _model_task(model_cfg) or "ASR"
     if task in {"TTS", "VC"}:
         metric_task = _metric_task_hint(metrics)
         if metric_task in {"TTS", "VC"}:
@@ -343,8 +343,61 @@ def _build_tool_arguments(
     audio_path: Path | None,
     output_audio_dir: Path,
     tool_args: dict[str, Any] | None = None,
+    timeline_dir: Path | None = None,
 ) -> dict[str, Any]:
-    task_name = task.upper()
+    task_name = _normalize_task(task) or task.upper()
+    if task_name == "FULL_DUPLEX":
+        key = str(sample.get("key") or "sample").strip() or "sample"
+        user_segments = sample.get("user_segments")
+        if not isinstance(user_segments, list) or not user_segments:
+            raise ValueError(f"FULL_DUPLEX sample has no user_segments: {key}")
+        duration = sample.get("duration")
+        if (
+            duration is None
+            or isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not math.isfinite(float(duration))
+            or float(duration) <= 0
+        ):
+            raise ValueError(f"FULL_DUPLEX sample has invalid duration: {key}")
+        timeline_record: dict[str, Any] = {
+            "schema_version": sample.get("schema_version", 1),
+            "key": key,
+            "time_unit": str(sample.get("time_unit") or "seconds"),
+            "time_origin": str(sample.get("time_origin") or "conversation_start"),
+            "duration": duration,
+            "user_segments": user_segments,
+        }
+        if isinstance(sample.get("metadata"), dict):
+            timeline_record["metadata"] = sample["metadata"]
+        target_dir = timeline_dir or output_audio_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        timeline_jsonl_path = target_dir / f"{_safe_filename(key)}.jsonl"
+        timeline_jsonl_path.write_text(
+            json.dumps(timeline_record, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        arguments: dict[str, Any] = {
+            "timeline_jsonl": str(timeline_jsonl_path),
+            "timeline": timeline_record,
+            "schema_version": timeline_record["schema_version"],
+            "key": key,
+            "time_unit": timeline_record["time_unit"],
+            "time_origin": timeline_record["time_origin"],
+            "duration": timeline_record["duration"],
+            "user_segments": timeline_record["user_segments"],
+        }
+        if "metadata" in timeline_record:
+            arguments["metadata"] = timeline_record["metadata"]
+        if (
+            argument_name
+            and argument_name not in {"audio_path", "audio", "wav"}
+            and argument_name not in arguments
+        ):
+            arguments[argument_name] = str(timeline_jsonl_path)
+        if tool_args:
+            arguments.update(tool_args)
+        return arguments
     if task_name == "TTA":
         key = str(sample.get("key", "sample"))
         caption = str(
@@ -538,6 +591,7 @@ SAFE_ENV_VALUE_KEYS = {
 PATH_ARGUMENT_HINTS = ("audio", "path", "file", "dir", "jsonl")
 TEXT_ARGUMENT_HINTS = ("text", "prompt", "reference", "target")
 KWS_ARGUMENT_HINTS = ("keyword", "threshold")
+TIMELINE_ARGUMENT_HINTS = ("timeline", "segment", "duration")
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -737,6 +791,7 @@ def _is_dynamic_argument_key(key: str) -> bool:
         any(hint in lower for hint in PATH_ARGUMENT_HINTS)
         or any(hint in lower for hint in TEXT_ARGUMENT_HINTS)
         or any(hint in lower for hint in KWS_ARGUMENT_HINTS)
+        or any(hint in lower for hint in TIMELINE_ARGUMENT_HINTS)
     )
 
 
@@ -1317,8 +1372,12 @@ def main() -> int:
             raise ValueError("Worker keys must be unique and belong to the selected dataset scope")
         selected = set(selected_keys)
         samples = [sample for sample in samples if str(sample.get("key", "")) in selected]
-    sample_task = str(samples[0].get("task", "ASR")) if samples else "ASR"
-    sample_language = str(samples[0].get("language", "")) if samples else ""
+    first_sample = samples[0] if samples else {}
+    raw_sample_task = str(first_sample.get("task") or "").strip()
+    if not raw_sample_task and "user_segments" in first_sample and "schema_version" in first_sample:
+        raw_sample_task = "FULL_DUPLEX"
+    sample_task = raw_sample_task
+    sample_language = str(first_sample.get("language") or "") if samples else ""
 
     model_cfg = _load_yaml(model_dir / "config.yaml")
     model_name = canonical_model_name(model_dir, model_cfg)
@@ -1576,7 +1635,7 @@ def main() -> int:
                     try:
                         audio_path = (
                             None
-                            if _normalize_task(sample_task) == "TTA"
+                            if _normalize_task(sample_task) in {"TTA", "FULL_DUPLEX"}
                             else _materialize_sample_audio(repo_root, sample, scratch_dir)
                         )
                         arguments = _build_tool_arguments(
@@ -1588,6 +1647,7 @@ def main() -> int:
                             audio_path=audio_path,
                             output_audio_dir=output_audio_dir,
                             tool_args=tool_args,
+                            timeline_dir=scratch_dir / "timelines",
                         )
                         arguments = _filter_tool_arguments(
                             arguments,

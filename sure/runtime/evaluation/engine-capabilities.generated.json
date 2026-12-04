@@ -6,7 +6,7 @@
     "speech_enhancement": "se"
   },
   "engine": {
-    "commit": "137fbcc8b89b8c96ca10e641d409808c22165435",
+    "commit": "3e26591958d508ca5b1b550fd6c5b74082abe741",
     "path": "sure/external/sure-evaluation"
   },
   "schema": "sure.engine_capabilities.v1",
@@ -16,9 +16,11 @@
         "asr",
         "classification",
         "doa",
+        "full_duplex",
         "gr",
         "kws",
         "lid",
+        "mer",
         "rir",
         "s2tt",
         "sa_asr",
@@ -1037,6 +1039,84 @@
       ],
       "tool_name": "estimate_direction"
     },
+    "full_duplex": {
+      "default_language": "any",
+      "engine_task": "full_duplex",
+      "evaluation_bridge": "full_duplex_jsonl",
+      "fixture_root": "fixtures/tasks/full_duplex/full_duplex_smoke",
+      "io_contract": {
+        "input_type": "timeline_jsonl",
+        "primary_field": "system_segments"
+      },
+      "language_sensitive": false,
+      "metrics": [
+        "eit",
+        "ert",
+        "fsed",
+        "ird"
+      ],
+      "readiness_requirements": {
+        "engine_routes": true,
+        "evaluation_bridge": true,
+        "fixture_ground_truth": true,
+        "fixture_index": true,
+        "fixture_provenance": true,
+        "io_contract": true,
+        "tool_name": true
+      },
+      "ready": true,
+      "required_roles": [
+        "reference_jsonl",
+        "sample_output"
+      ],
+      "routes": [
+        {
+          "input_contract": "full_duplex_jsonl",
+          "language": "any",
+          "metric": "ird",
+          "optional_roles": [],
+          "pipeline_id": "full_duplex.any.ird.duplex_timeline_v1.fdbench_timing_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "full_duplex_jsonl",
+          "language": "any",
+          "metric": "fsed",
+          "optional_roles": [],
+          "pipeline_id": "full_duplex.any.fsed.duplex_timeline_v1.fdbench_timing_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "full_duplex_jsonl",
+          "language": "any",
+          "metric": "ert",
+          "optional_roles": [],
+          "pipeline_id": "full_duplex.any.ert.duplex_timeline_v1.fdbench_timing_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "full_duplex_jsonl",
+          "language": "any",
+          "metric": "eit",
+          "optional_roles": [],
+          "pipeline_id": "full_duplex.any.eit.duplex_timeline_v1.fdbench_timing_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        }
+      ],
+      "tool_name": "evaluate_duplex_timing"
+    },
     "gr": {
       "default_language": "any",
       "engine_task": "classification",
@@ -1200,6 +1280,189 @@
         }
       ],
       "tool_name": "identify_language"
+    },
+    "mer": {
+      "default_language": "any",
+      "engine_task": "mer",
+      "evaluation_bridge": "mer_jsonl",
+      "fixture_root": "fixtures/tasks/mer/mer_smoke",
+      "io_contract": {
+        "input_type": "audio_path",
+        "nonempty_fields": [
+          "valence",
+          "arousal"
+        ],
+        "primary_field": "valence",
+        "required_fields": [
+          "valence",
+          "arousal"
+        ]
+      },
+      "language_sensitive": false,
+      "metrics": [
+        "ccc",
+        "dynamic_ccc",
+        "dynamic_mae",
+        "dynamic_pcc",
+        "dynamic_r2",
+        "dynamic_rmse",
+        "mae",
+        "pcc",
+        "r2",
+        "rmse"
+      ],
+      "readiness_requirements": {
+        "engine_routes": true,
+        "evaluation_bridge": true,
+        "fixture_ground_truth": true,
+        "fixture_index": true,
+        "fixture_provenance": true,
+        "io_contract": true,
+        "tool_name": true
+      },
+      "ready": true,
+      "required_roles": [
+        "reference_jsonl",
+        "sample_output"
+      ],
+      "routes": [
+        {
+          "input_contract": "mer_static_jsonl",
+          "language": "any",
+          "metric": "rmse",
+          "optional_roles": [
+            "aggregation"
+          ],
+          "pipeline_id": "mer.any.rmse.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_static_jsonl",
+          "language": "any",
+          "metric": "mae",
+          "optional_roles": [
+            "aggregation"
+          ],
+          "pipeline_id": "mer.any.mae.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_static_jsonl",
+          "language": "any",
+          "metric": "pcc",
+          "optional_roles": [
+            "aggregation"
+          ],
+          "pipeline_id": "mer.any.pcc.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_static_jsonl",
+          "language": "any",
+          "metric": "r2",
+          "optional_roles": [
+            "aggregation"
+          ],
+          "pipeline_id": "mer.any.r2.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_static_jsonl",
+          "language": "any",
+          "metric": "ccc",
+          "optional_roles": [
+            "aggregation"
+          ],
+          "pipeline_id": "mer.any.ccc.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_dynamic_jsonl",
+          "language": "any",
+          "metric": "dynamic_rmse",
+          "optional_roles": [
+            "aggregation",
+            "timestamp_tolerance_sec"
+          ],
+          "pipeline_id": "mer.any.dynamic_rmse.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_dynamic_jsonl",
+          "language": "any",
+          "metric": "dynamic_mae",
+          "optional_roles": [
+            "aggregation",
+            "timestamp_tolerance_sec"
+          ],
+          "pipeline_id": "mer.any.dynamic_mae.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_dynamic_jsonl",
+          "language": "any",
+          "metric": "dynamic_pcc",
+          "optional_roles": [
+            "aggregation",
+            "timestamp_tolerance_sec"
+          ],
+          "pipeline_id": "mer.any.dynamic_pcc.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_dynamic_jsonl",
+          "language": "any",
+          "metric": "dynamic_r2",
+          "optional_roles": [
+            "aggregation",
+            "timestamp_tolerance_sec"
+          ],
+          "pipeline_id": "mer.any.dynamic_r2.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        },
+        {
+          "input_contract": "mer_dynamic_jsonl",
+          "language": "any",
+          "metric": "dynamic_ccc",
+          "optional_roles": [
+            "aggregation",
+            "timestamp_tolerance_sec"
+          ],
+          "pipeline_id": "mer.any.dynamic_ccc.mer_jsonl_v1.mer_regression_v1",
+          "required_roles": [
+            "reference_jsonl",
+            "sample_output"
+          ]
+        }
+      ],
+      "tool_name": "predict_music_emotion"
     },
     "rir": {
       "default_language": "any",
@@ -1600,6 +1863,7 @@
       },
       "language_sensitive": true,
       "metrics": [
+        "cpcer",
         "cpwer"
       ],
       "readiness_requirements": {
@@ -1614,7 +1878,8 @@
       "ready": true,
       "required_roles": [
         "hyp",
-        "ref"
+        "ref",
+        "sessions"
       ],
       "routes": [
         {
@@ -1637,6 +1902,30 @@
           "required_roles": [
             "hyp",
             "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/ear1_scorer",
+          "language": "zh",
+          "metric": "cpcer",
+          "optional_roles": [],
+          "pipeline_id": "sa_asr.zh.cpcer.conversion_sa_asr_ear1_submission_v2.ear1_norm_v2.ear1_scorer_v2",
+          "required_roles": [
+            "hyp",
+            "ref",
+            "sessions"
+          ]
+        },
+        {
+          "input_contract": "scoring/ear1_scorer",
+          "language": "zh",
+          "metric": "cpcer",
+          "optional_roles": [],
+          "pipeline_id": "sa_asr.zh.cpcer.conversion_sa_asr_ear1_submission_v1.ear1_norm_v1.ear1_scorer_v1",
+          "required_roles": [
+            "hyp",
+            "ref",
+            "sessions"
           ]
         }
       ],
@@ -1667,7 +1956,8 @@
       "ready": true,
       "required_roles": [
         "hyp",
-        "ref"
+        "ref",
+        "sessions"
       ],
       "routes": [
         {
@@ -1679,6 +1969,30 @@
           "required_roles": [
             "hyp",
             "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/ear1_scorer",
+          "language": "any",
+          "metric": "der",
+          "optional_roles": [],
+          "pipeline_id": "sd.any.der.conversion_sd_ear1_submission_v1.ear1_scorer_v2",
+          "required_roles": [
+            "hyp",
+            "ref",
+            "sessions"
+          ]
+        },
+        {
+          "input_contract": "scoring/ear1_scorer",
+          "language": "any",
+          "metric": "der",
+          "optional_roles": [],
+          "pipeline_id": "sd.any.der.conversion_sd_ear1_submission_v1.ear1_scorer_v1",
+          "required_roles": [
+            "hyp",
+            "ref",
+            "sessions"
           ]
         }
       ],

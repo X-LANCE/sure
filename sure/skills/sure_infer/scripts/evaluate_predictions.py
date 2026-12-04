@@ -53,6 +53,10 @@ LOWER_IS_BETTER_METRICS = {
     "mer",
     "der",
     "cpwer",
+    "rmse",
+    "mae",
+    "dynamic_rmse",
+    "dynamic_mae",
     "tts_wer",
     "tts_cer",
     "vc_wer",
@@ -1163,6 +1167,26 @@ def evaluate_audio_prediction_file_external(
     }
 
 
+def _infer_row_task(row: dict[str, Any]) -> str:
+    explicit = str(row.get("task") or "").strip()
+    if explicit:
+        return explicit.upper()
+    if "user_segments" in row and "schema_version" in row:
+        return "FULL_DUPLEX"
+    if "valence" in row and "arousal" in row:
+        return "MER"
+    return ""
+
+
+def _finite_number(value: Any, *, label: str) -> float:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{label} must be a finite number")
+    return numeric
+
+
 def evaluate_structured_prediction_file_external(
     dataset_manager: DatasetManager,
     sota_manager: SOTAManager,
@@ -1179,7 +1203,7 @@ def evaluate_structured_prediction_file_external(
     pipeline_id_override: str | None = None,
     task_override: str | None = None,
 ) -> dict[str, Any]:
-    """Bridge structured KWS, VAD, and SV predictions to engine-owned routes."""
+    """Bridge structured KWS, VAD, SV, MER, and FULL_DUPLEX predictions to engine-owned routes."""
 
     canonical_name = dataset_manager.normalize_dataset_name(dataset_name)
     jsonl_path = dataset_manager.get_jsonl_path(canonical_name)
@@ -1188,7 +1212,7 @@ def evaluate_structured_prediction_file_external(
     all_samples = load_jsonl(jsonl_path)
     if not all_samples:
         raise ValueError(f"Dataset has no samples: {canonical_name}")
-    dataset_task = str(all_samples[0].get("task", "")).upper()
+    dataset_task = _infer_row_task(all_samples[0])
     task = str(task_override or dataset_task).upper()
     language = str(all_samples[0].get("language") or "any")
     requested_metric = metric_override or _metric_from_sota(
@@ -1226,6 +1250,7 @@ def evaluate_structured_prediction_file_external(
     run_dir.mkdir(parents=True, exist_ok=True)
     task_upper = task.upper().replace("-", "_")
     output_rows: list[dict[str, Any]] = []
+    reference_rows: list[dict[str, Any]] = []
     for sample in samples:
         key = str(sample.get("key", ""))
         wrapper_row = structured_predictions[key]
@@ -1245,6 +1270,64 @@ def evaluate_structured_prediction_file_external(
             output_rows.append(
                 {"key": key, "result": {"embedding": embedding, "dimension": len(embedding)}}
             )
+        elif task_upper == "MER":
+            music_id = str(sample.get("music_id") or key).strip()
+            if not music_id:
+                raise ValueError(f"MER sample {key} is missing music_id")
+            ref_row: dict[str, Any] = {
+                "music_id": music_id,
+                "valence": _finite_number(sample.get("valence"), label=f"MER reference {key} valence"),
+                "arousal": _finite_number(sample.get("arousal"), label=f"MER reference {key} arousal"),
+            }
+            pred_row: dict[str, Any] = {
+                "music_id": str(prediction.get("music_id") or music_id).strip() or music_id,
+                "valence": _finite_number(prediction.get("valence"), label=f"MER sample {key} valence"),
+                "arousal": _finite_number(prediction.get("arousal"), label=f"MER sample {key} arousal"),
+            }
+            if sample.get("frame_time") is not None:
+                ref_ft = _finite_number(sample.get("frame_time"), label=f"MER reference {key} frame_time")
+                pred_ft = _finite_number(
+                    prediction.get("frame_time") if prediction.get("frame_time") is not None else ref_ft,
+                    label=f"MER sample {key} frame_time",
+                )
+                ref_row["frame_time"] = ref_ft
+                pred_row["frame_time"] = pred_ft
+            reference_rows.append(ref_row)
+            output_rows.append(pred_row)
+        elif task_upper == "FULL_DUPLEX":
+            system_segments = prediction.get("system_segments")
+            if not isinstance(system_segments, list):
+                raise ValueError(f"FULL_DUPLEX sample {key} is missing a system_segments list")
+            user_segments = sample.get("user_segments")
+            if not isinstance(user_segments, list) or not user_segments:
+                raise ValueError(f"FULL_DUPLEX reference {key} is missing a non-empty user_segments list")
+            duration = sample.get("duration")
+            if duration is None or isinstance(duration, bool) or not isinstance(duration, (int, float)):
+                raise ValueError(f"FULL_DUPLEX reference {key} is missing numeric duration")
+            schema_version = sample.get("schema_version", 1)
+            time_unit = str(sample.get("time_unit") or "seconds")
+            time_origin = str(sample.get("time_origin") or "conversation_start")
+            ref_row = {
+                "schema_version": schema_version,
+                "key": key,
+                "time_unit": time_unit,
+                "time_origin": time_origin,
+                "duration": duration,
+                "user_segments": user_segments,
+            }
+            if isinstance(sample.get("metadata"), dict):
+                ref_row["metadata"] = sample["metadata"]
+            pred_row = {
+                "schema_version": prediction.get("schema_version", schema_version),
+                "key": str(prediction.get("key") or key),
+                "time_unit": str(prediction.get("time_unit") or time_unit),
+                "time_origin": str(prediction.get("time_origin") or time_origin),
+                "system_segments": system_segments,
+            }
+            if isinstance(prediction.get("metadata"), dict):
+                pred_row["metadata"] = prediction["metadata"]
+            reference_rows.append(ref_row)
+            output_rows.append(pred_row)
         else:
             raise ExternalEvaluationUnsupported(f"task {task!r} has no structured evaluation bridge")
 
@@ -1273,6 +1356,12 @@ def evaluate_structured_prediction_file_external(
                 + "\n"
                 for sample in samples
             ),
+            encoding="utf-8",
+        )
+    elif task_upper in {"MER", "FULL_DUPLEX"}:
+        reference_jsonl = run_dir / "reference.jsonl"
+        reference_jsonl.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in reference_rows),
             encoding="utf-8",
         )
 
@@ -1808,7 +1897,9 @@ def _peek_dataset_task_language(dataset_manager: DatasetManager, dataset_name: s
             if not line.strip():
                 continue
             row = json.loads(line)
-            return str(row.get("task", "")).upper(), str(row.get("language", "auto")).lower()
+            task_name = _infer_row_task(row)
+            default_lang = "any" if task_name in {"MER", "FULL_DUPLEX"} else "auto"
+            return task_name, str(row.get("language") or default_lang).lower()
     raise ValueError(f"Dataset has no samples: {dataset_name}")
 
 

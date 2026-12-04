@@ -61,6 +61,26 @@
 			"source_url": "https://github.com/PigeonDan1/sure/tree/harness-tui-agent/fixtures/tasks/tta/tta_smoke",
 			"citation_url": "https://github.com/PigeonDan1/sure/blob/harness-tui-agent/fixtures/tasks/tta/README.md"
 		},
+		"sure_full_duplex_smoke": {
+			"repository": "X-LANCE/sure",
+			"revision": "synthetic FULL_DUPLEX smoke fixture",
+			"configuration": "full_duplex_smoke",
+			"split": "test",
+			"license": "MIT",
+			"license_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/LICENSE",
+			"source_url": "https://github.com/X-LANCE/sure/tree/harness-tui-agent/fixtures/tasks/full_duplex/full_duplex_smoke",
+			"citation_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/fixtures/tasks/full_duplex/README.md"
+		},
+		"sure_mer_smoke": {
+			"repository": "X-LANCE/sure",
+			"revision": "synthetic MER smoke fixture",
+			"configuration": "mer_smoke",
+			"split": "test",
+			"license": "MIT",
+			"license_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/LICENSE",
+			"source_url": "https://github.com/X-LANCE/sure/tree/harness-tui-agent/fixtures/tasks/mer/mer_smoke",
+			"citation_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/fixtures/tasks/mer/README.md"
+		},
 		"aishell1": {
 			"repository": "OpenSLR SLR33",
 			"revision": "AISHELL-1 corpus release",
