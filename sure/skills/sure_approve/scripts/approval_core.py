@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Iterable
 
 
@@ -33,8 +33,10 @@ from deployment_binding import DeploymentBindingError, load_deployment_binding
 from deployment_contract import declared_server_protocol
 from model_child_env import model_child_env
 from model_wrapper_mcp_server import _tool_names
+from runtime_smoke import collect_stage_evidence, prune_stale_outputs, verify_container_smoke
 from server_protocol import MCP_SERVER_PROTOCOL
 from sure.runtime import bundle_content
+from sure.runtime.docker_runtime import DockerError, resolve_docker_runtime
 from sure.runtime.model_server.launch import resolve_python_server_command
 from sure.runtime.model_server.tool_contract import ToolContractError, tool_contracts
 from sure.site.loader import SitePolicyError, load_site_policy
@@ -932,6 +934,12 @@ def verify_runtime(run_dir: Path) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="sure-approve-smoke-", dir=candidate.parent) as smoke_root:
             smoke_candidate = Path(smoke_root) / candidate.name
             _mirror_candidate_for_smoke(candidate, smoke_candidate)
+            mirror_artifacts = smoke_candidate / "artifacts"
+            mirror_artifacts.mkdir(exist_ok=True)
+            # Same rule as the container smoke: the stage results this run must
+            # produce are removed first, so an old passing copy cannot stand in
+            # for an execution that never happened.
+            removed = prune_stale_outputs(mirror_artifacts)
             validation_output = Path(smoke_root) / "validation-output"
             validation_output.mkdir()
             child_env.update(
@@ -952,58 +960,51 @@ def verify_runtime(run_dir: Path) -> dict[str, Any]:
                     env=child_env,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise ApprovalError("candidate runtime smoke timed out after 1800s") from exc
-        smoke = {"command": [python, "validate.py"], "exit_code": completed.returncode, "stdout_sha256": sha256_bytes(completed.stdout.encode()), "stderr": completed.stderr[-2000:]}
+                raise ApprovalError("RUNTIME_SMOKE_TIMEOUT: candidate runtime smoke timed out after 1800s") from exc
+            if completed.returncode != 0:
+                raise ApprovalError(
+                    f"RUNTIME_SMOKE_EXITED_NONZERO: candidate runtime smoke exited {completed.returncode}: "
+                    f"{completed.stderr[-2000:]}"
+                )
+            try:
+                stage_evidence = collect_stage_evidence(
+                    mirror_artifacts,
+                    expected_model_dir=str(smoke_candidate.resolve()),
+                    runtime_label="python",
+                    normalize=lambda value: str(Path(value).resolve()),
+                )
+            except DockerError as exc:
+                raise ApprovalError(str(exc)) from exc
+        smoke = {
+            "mode": "python",
+            "command": [python, "validate.py"],
+            "exit_code": completed.returncode,
+            "stdout_sha256": sha256_bytes(completed.stdout.encode()),
+            "stdout_tail": completed.stdout[-2000:],
+            "stderr": completed.stderr[-2000:],
+            "pruned_outputs": removed,
+            "validate": stage_evidence,
+        }
+        tool: dict[str, Any] = {"kind": "python", "executable": python, "validate_py_sha256": sha256_file(validate)}
     else:
-        image_ref = str(binding.get("target_image_ref") or "")
-        pull = subprocess.run(["docker", "pull", image_ref], capture_output=True, text=True, timeout=1800, check=False)
-        if pull.returncode != 0:
-            raise ApprovalError(f"candidate image pull verification failed: {pull.stderr[-2000:]}")
-        container = binding["container"]
-        model_target = str(container["model_mount"]["target"])
-        # Mount targets name locations inside the image, so they are POSIX on
-        # every host; a trailing slash in the binding must not leave a second
-        # one in the nested target.
-        artifacts_target = str(PurePosixPath(model_target) / "artifacts")
-        with tempfile.TemporaryDirectory(prefix="sure-approve-validation-") as validation_root:
-            validation_output = Path(validation_root)
-            # The model mount is read-only, and validate.py persists its stage
-            # artifacts inside the bundle. Overlay a writable copy of what the
-            # bundle already ships: the sealed tree keeps one digest, and the
-            # container still sees artifact_manifest.json and the fixtures.
-            if not (candidate / "artifacts").is_dir():
-                raise ApprovalError(f"candidate has no artifacts/ directory: {candidate / 'artifacts'}")
-            shutil.copytree(candidate / "artifacts", validation_output, dirs_exist_ok=True)
-            # The image may run as a non-root USER while the copied tree
-            # belongs to the approving account; copytree preserves the host
-            # permission bits, so open up every directory (validate.py writes
-            # stage artifacts and audio outputs) and every file in the copy.
-            for overlay_root, _dirs, overlay_files in os.walk(validation_output):
-                os.chmod(overlay_root, 0o777)
-                for name in overlay_files:
-                    os.chmod(Path(overlay_root) / name, 0o666)
-            command = [
-                "docker",
-                "run",
-                "--rm",
-                "--mount",
-                f"type=bind,src={candidate},dst={model_target},readonly",
-                "--mount",
-                f"type=bind,src={validation_output},dst={artifacts_target}",
-                "--workdir",
-                str(container["working_dir"]),
-            ]
-            if container.get("gpu_required") is True:
-                command.extend(["--gpus", "all"])
-            command.extend([image_ref, str(container["python_executable"]), f"{model_target}/validate.py"])
-            completed = subprocess.run(command, capture_output=True, text=True, timeout=1800, check=False)
-        smoke = {"command": command, "pull_stdout_sha256": sha256_bytes(pull.stdout.encode()), "exit_code": completed.returncode, "stdout_sha256": sha256_bytes(completed.stdout.encode()), "stderr": completed.stderr[-2000:]}
-    if completed.returncode != 0:
-        raise ApprovalError(f"candidate runtime verification failed: {smoke['stderr']}")
+        try:
+            docker_runtime = resolve_docker_runtime("approve")
+        except DockerError as exc:
+            raise ApprovalError(str(exc)) from exc
+        # The container branch proves four facts and records them: which client
+        # ran, that the pinned image is in the daemon, that this run's four
+        # stage results were written inside the mounted model directory, and
+        # that the candidate digest did not change. An exit code alone proved
+        # nothing on the host where a wrapper exited 0 after printing a failure.
+        try:
+            smoke = verify_container_smoke(candidate, binding, docker_runtime, timeout=1800.0)
+        except DockerError as exc:
+            raise ApprovalError(str(exc)) from exc
+        tool = {"kind": "container", **smoke["docker"]}
     after, _, _ = tree_digest(candidate, publication=True)
     if after != current_digest:
-        raise ApprovalError("runtime verification mutated the candidate bundle")
-    return {"schema": "sure.approve.runtime_verification.v1", "status": "passed", "verified_at": now_iso(), "runtime_kind": runtime_kind, "candidate_digest_before": current_digest, "candidate_digest_after": after, "binding": binding, "server_contract": contract, "smoke": smoke}
+        raise ApprovalError("RUNTIME_SMOKE_MUTATED_CANDIDATE: runtime verification mutated the candidate bundle")
+    return {"schema": "sure.approve.runtime_verification.v1", "status": "passed", "verified_at": now_iso(), "runtime_kind": runtime_kind, "candidate_digest_before": current_digest, "candidate_digest_after": after, "binding": binding, "server_contract": contract, "tool": tool, "smoke": smoke}
 
 
 def verify_decision(review_path: Path, decision: str, rationale: str | None) -> dict[str, Any]:
