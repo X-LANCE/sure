@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import approval_core
+from sure.runtime.docker_runtime import DockerRuntime
 
 
 class ContainerValidationMountTests(unittest.TestCase):
@@ -44,6 +45,7 @@ class ContainerValidationMountTests(unittest.TestCase):
             binding = {
                 "runtime_kind": "container",
                 "target_image_ref": "registry.example/demo@sha256:" + "a" * 64,
+                "target_image_digest": "sha256:" + "a" * 64,
                 "container": {
                     "model_mount": {"target": model_target},
                     "working_dir": "/workspace/model",
@@ -52,13 +54,28 @@ class ContainerValidationMountTests(unittest.TestCase):
                 },
             }
             observed: dict[str, object] = {}
+            image_ref = binding["target_image_ref"]
 
             def run(command: list[str], **_: object) -> mock.Mock:
+                if command[1] == "version":
+                    return mock.Mock(
+                        returncode=0,
+                        stdout="Client: Docker Engine - Community (sure shim)\nServer:\n API version: 1.43\n",
+                        stderr="",
+                    )
                 if command[1] == "pull":
                     return mock.Mock(returncode=0, stdout="", stderr="")
+                if command[1] == "image":
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps({"Id": "sha256:" + "b" * 64, "RepoDigests": [image_ref]}),
+                        stderr="",
+                    )
                 observed["command"] = command
                 mounts = [value for value in command if value.startswith("type=bind")]
                 observed["mounts"] = mounts
+                model_mount = next(value for value in mounts if value.endswith(",readonly"))
+                model_target = model_mount.removeprefix("type=bind,src=").split(",dst=", 1)[1].removesuffix(",readonly")
                 validation_mount = next(value for value in mounts if value.endswith(",dst=/workspace/model/artifacts"))
                 validation_source = Path(
                     validation_mount.removeprefix("type=bind,src=").removesuffix(",dst=/workspace/model/artifacts")
@@ -68,12 +85,22 @@ class ContainerValidationMountTests(unittest.TestCase):
                     path.relative_to(validation_source).as_posix(): stat.S_IMODE(path.stat().st_mode)
                     for path in validation_source.rglob("*")
                 }
-                return mock.Mock(returncode=0, stdout="", stderr="")
+                for stage in ("import", "load", "infer", "contract"):
+                    (validation_source / f"{stage}_result.json").write_text(
+                        json.dumps({f"{stage}_passed": True, "model_dir": model_target}) + "\n",
+                        encoding="utf-8",
+                    )
+                return mock.Mock(returncode=0, stdout="validation passed\n", stderr="")
 
             with (
                 mock.patch.object(approval_core, "tree_digest", return_value=("digest", [], [])),
                 mock.patch.object(approval_core, "load_deployment_binding", return_value=binding),
                 mock.patch.object(approval_core, "verify_server_contract", return_value={"status": "passed"}),
+                mock.patch.object(
+                    approval_core,
+                    "resolve_docker_runtime",
+                    return_value=DockerRuntime(("docker",), "test"),
+                ),
                 mock.patch.object(approval_core.subprocess, "run", side_effect=run),
             ):
                 result = approval_core.verify_runtime(run_dir)

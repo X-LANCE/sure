@@ -120,6 +120,7 @@ jobs:
           python -m unittest discover -s sure/skills/sure_agent_eval/scripts -p "test_*.py"
           python -m unittest discover -s sure/skills/sure_eval/scripts -p "test_*.py"
           python -m unittest discover -s sure/runtime/harness -p "test_*.py"
+          python -m unittest sure.runtime.test_docker_runtime
           python -m unittest discover -s sure/runtime/memory -p "test_*.py"
           python -m unittest discover -s sure/runtime/model -p "test_*.py"
           python -m unittest discover -s sure/runtime/model_server -p "test_*.py"
