@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from dataset_languages import resolve_evaluation_language
 from evaluation_capabilities import (
     EngineRouteUnavailable,
     build_engine_plan,
@@ -206,6 +207,7 @@ def build_route_plan(
         capabilities: dict[str, Any] = {}
         metrics: list[str] = requested_metrics
         try:
+            language = resolve_evaluation_language(dataset, task=task, default="", context=dataset_name)
             engine_task = normalize_engine_task(task)
             capabilities = discover_engine_capabilities(engine_root, task, language)
             metrics = _selected_metrics(requested_metrics, capabilities)

@@ -44,7 +44,9 @@ sys.path.insert(0, str(SCRIPT_DIR.parents[2] / "runtime" / "harness"))
 sys.path.insert(0, str(HARNESS_ROOT))
 
 from agent_spec import render_prompt  # noqa: E402
+from dataset_languages import resolve_dataset_languages  # noqa: E402
 from model_child_env import model_child_env  # noqa: E402
+from sure.runtime.prediction_payload import normalize_prediction_payload  # noqa: E402
 from sure.site.loader import load_site_policy  # noqa: E402
 from sure_eval.core.config import Config  # noqa: E402
 from sure_eval.datasets.dataset_manager import DatasetManager  # noqa: E402
@@ -83,6 +85,31 @@ def _read_json(path: Path) -> dict[str, Any]:
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _stage_allowed_tool_args(stage: dict[str, Any]) -> set[str]:
+    config_path_raw = stage.get("config_path")
+    if not config_path_raw:
+        return set()
+    config_path = Path(str(config_path_raw))
+    if not config_path.is_file():
+        return set()
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return set()
+    if not isinstance(config, dict):
+        return set()
+    tool_name = str((stage.get("tool_names") or [""])[0])
+    for tool in config.get("tools") or []:
+        if not isinstance(tool, dict):
+            continue
+        if tool_name and str(tool.get("name") or "") != tool_name:
+            continue
+        schema = tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else {}
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        return {str(key) for key in props}
+    return set()
 
 
 def _tsv_safe(text: str) -> str:
@@ -218,8 +245,12 @@ class McpToolClient:
         self._close_log()
 
 
-def extract_text(result: Any) -> str:
+def extract_text(result: Any, *, task: str = "") -> str:
     """Pull the stage's text answer out of a model.predict result payload."""
+    if task.strip().upper() == "S2TT":
+        if not isinstance(result, (str, dict)):
+            return ""
+        return normalize_prediction_payload(result, task="S2TT")[0].strip()
     if isinstance(result, str):
         return result.strip()
     if isinstance(result, dict):
@@ -459,6 +490,24 @@ def run_agent(
                                         output_path = product_dir / "enhanced" / str(stage["id"]) / dataset_id / f"{_safe_key(key)}.wav"
                                         output_path.parent.mkdir(parents=True, exist_ok=True)
                                         arguments["output_path"] = str(output_path)
+                                    else:
+                                        allowed_args = _stage_allowed_tool_args(stage)
+                                        src_lang, tgt_lang = resolve_dataset_languages(
+                                            dataset, fallback=row, context=dataset_id
+                                        )
+                                        if src_lang and src_lang != "auto":
+                                            for key_name in ("language", "source_lang", "source_language"):
+                                                if key_name in allowed_args:
+                                                    arguments[key_name] = src_lang
+                                        if str(stage.get("task") or "").upper() == "S2TT":
+                                            if not tgt_lang or tgt_lang == "auto":
+                                                raise RuntimeError(
+                                                    f"S2TT dataset {dataset_id!r} requires an explicit target_language "
+                                                    f"(source_language={src_lang or 'unknown'!r})"
+                                                )
+                                            for key_name in ("target_lang", "target_language"):
+                                                if key_name in allowed_args:
+                                                    arguments[key_name] = tgt_lang
                                     answer = mcp_callers[stage["id"]](arguments)
                                     if _stage_output_modality(stage) == "audio":
                                         resolved = extract_audio_path(
@@ -498,7 +547,7 @@ def run_agent(
                                             f"{key}\t{value}\t{_sha256(Path(value))}\n"
                                         )
                                     else:
-                                        value = extract_text(answer)
+                                        value = extract_text(answer, task=str(stage.get("task") or ""))
                                         if not value:
                                             raise RuntimeError(f"stage {stage['id']!r} returned an empty answer")
                                         kind = "text"
@@ -508,11 +557,14 @@ def run_agent(
                                             f"stage {stage['id']!r}: an API-model stage takes text input, "
                                             "but the chain carries audio"
                                         )
+                                    src_lang, tgt_lang = resolve_dataset_languages(
+                                        dataset, fallback=row, context=dataset_id
+                                    )
                                     prompt = render_prompt(
                                         str(stage.get("prompt_template") or ""),
                                         text=value,
-                                        target_language=str(dataset.get("translation_language") or ""),
-                                        source_language=str(dataset.get("language") or ""),
+                                        target_language=tgt_lang,
+                                        source_language=src_lang,
                                         dataset=dataset_id,
                                         key=key,
                                     )
