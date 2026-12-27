@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,9 @@ sys.path.insert(0, str(HARNESS_ROOT))
 
 import evaluate_predictions as evaluation  # noqa: E402
 import generate_predictions_via_server as generation  # noqa: E402
+import prepare_sure_dataset  # noqa: E402
+import resolve_eval_input  # noqa: E402
+from sure_eval.datasets.source_resolver import SOURCE_ROOT_ENV  # noqa: E402
 from validate_prediction_files import validate_prediction_file  # noqa: E402
 
 
@@ -45,7 +49,7 @@ class _SotaManager:
         return None
 
 
-FAKE_FULL_DUPLEX_MCP_SERVER = r"""
+FAKE_STRUCTURED_MCP_SERVER = r"""
 import json
 import os
 import sys
@@ -72,10 +76,17 @@ for raw in sys.stdin:
     if method == "initialize":
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05"}}
     elif method == "tools/list":
-        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "evaluate_duplex_timing"}]}}
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": os.environ["TOOL_NAME"]}]}}
     elif method == "tools/call":
         arguments = (req.get("params") or {}).get("arguments") or {}
         record = {"arguments": arguments}
+        if os.environ["TOOL_NAME"] == "predict_music_emotion":
+            audio = Path(arguments["audio_path"])
+            assert audio.is_file()
+            response_payload = {
+                "mer_smoke_001": {"valence": 0.78, "arousal": 0.72},
+                "mer_smoke_002": {"valence": 0.28, "arousal": 0.31},
+            }[audio.stem]
         timeline_path = arguments.get("timeline_jsonl")
         if isinstance(timeline_path, str) and Path(timeline_path).is_file():
             record["timeline_jsonl_rows"] = [
@@ -346,6 +357,77 @@ class MerAndFullDuplexEvaluationBridgeTests(unittest.TestCase):
                 self.assertAlmostEqual(entry["result"]["score"], expected_score, places=6)
 
 
+class StructuredSourceProjectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.source = root / "sources" / "music"
+        self.raw = self.source / "raws" / "sample"
+        self.raw.mkdir(parents=True)
+        version = self.source / "sample_files" / "v1"
+        version.mkdir(parents=True)
+        self.samples = version / "sample.jsonl"
+        self.manager = generation.DatasetManager(generation.Config(data={"datasets": str(root / "prepared")}))
+        override = mock.patch.dict("os.environ", {SOURCE_ROOT_ENV: str(self.source.parent)})
+        override.start()
+        self.addCleanup(override.stop)
+
+    def _prepare(self, *rows: dict) -> Path:
+        self.samples.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return self.manager.download_and_convert(str(self.source))
+
+    def test_versioned_dynamic_mer_preserves_alignment_and_resolves_audio(self) -> None:
+        audio = self.raw / "clip.wav"
+        shutil.copyfile(MER_SMOKE_GT.parent / "mer_smoke_001.wav", audio)
+        frame = {
+            "attribute": {"path": audio.name, "size": audio.stat().st_size},
+            "music_id": "song",
+            "valence": 0.2,
+            "arousal": 0.6,
+        }
+        path = self._prepare(dict(frame, sample_id="a", frame_time=0), dict(frame, sample_id="b", frame_time=0.5))
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(r["key"], r["music_id"], r["frame_time"]) for r in rows], [("a", "song", 0), ("b", "song", 0.5)])
+        self.assertEqual(rows[0]["path"], str(audio))
+        self.assertEqual(rows[0]["metadata"]["version_id"], "v1")
+
+    def test_invalid_source_never_leaves_a_partial_projection(self) -> None:
+        audio = self.raw / "clip.wav"
+        shutil.copyfile(MER_SMOKE_GT.parent / "mer_smoke_001.wav", audio)
+        frame = dict(key="a", music_id="song", audio=audio.name, valence=0.2, arousal=0.6, frame_time=0)
+        timeline = json.loads(FULL_DUPLEX_SMOKE_GT.read_text(encoding="utf-8"))
+        for reason, rows in (
+            ("audio_not_found", [dict(frame, audio="missing.wav")]),
+            ("audio_not_found", [dict(frame, audio="missing/clip.wav")]),
+            ("music_id", [{k: v for k, v in frame.items() if k != "music_id"}]),
+            ("duplicate MER", [frame, dict(frame, key="b")]),
+            ("duplicate sample key", [frame, dict(frame, frame_time=0.5)]),
+            ("finite number", [dict(frame, arousal=True)]),
+            ("out-of-range", [dict(timeline, duration=2)]),
+            ("time_unit", [dict(timeline, time_unit="ms")]),
+            ("user_segments", [dict(timeline, user_segments=[])]),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self._prepare(*rows)
+            self.assertFalse(list(self.manager.jsonl_dir.glob("*.jsonl")))
+
+    def test_dynamic_metric_before_and_after_preparation(self) -> None:
+        shutil.copyfile(MER_SMOKE_GT.parent / "mer_smoke_001.wav", self.raw / "clip.wav")
+        frame = dict(key="a", music_id="song", audio="raws/sample/clip.wav", valence=0.2, arousal=0.6, frame_time=0)
+        self.samples.write_text(json.dumps(frame) + "\n", encoding="utf-8")
+
+        def selection(name: str, *metrics: str) -> list[str]:
+            detail, = resolve_eval_input._dataset_details(self.manager, [name], list(metrics), ENGINE_ROOT, model_task="MER")
+            return detail["default_metrics"]
+
+        self.assertEqual(selection(str(self.source)), ["dynamic_rmse"])
+        path = self.manager.download_and_convert(str(self.source))
+        self.assertEqual(selection(str(self.source)), ["dynamic_rmse"])
+        self.assertEqual(selection(path.stem), ["dynamic_rmse"])
+        self.assertEqual(selection(str(self.source), "dynamic_mae"), ["dynamic_mae"])
+
+
 class FullDuplexInferenceArgumentsTests(unittest.TestCase):
     def test_build_tool_arguments_passes_timeline_jsonl_and_fields_without_audio_path(self) -> None:
         sample = json.loads(FULL_DUPLEX_SMOKE_GT.read_text(encoding="utf-8").strip())
@@ -370,9 +452,10 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
             self.assertEqual(arguments["duration"], sample["duration"])
             self.assertEqual(arguments["key"], "full_duplex_smoke_001")
 
-    def test_sure_infer_sends_timeline_to_model_server_and_evaluates_ird(self) -> None:
+    def test_source_directory_to_model_server_and_real_engine(self) -> None:
         fixture_sample = json.loads(FULL_DUPLEX_SMOKE_GT.read_text(encoding="utf-8").strip())
         for schema_variant, properties, required in (
+            ("audio", {"audio_path": {"type": "string"}}, ["audio_path"]),
             (
                 "timeline_jsonl_file",
                 {"timeline_jsonl": {"type": "string"}},
@@ -390,27 +473,58 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
         ):
             with self.subTest(schema=schema_variant), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
+                is_mer = schema_variant == "audio"
+                task = "MER" if is_mer else "FULL_DUPLEX"
+                tool = "predict_music_emotion" if is_mer else "evaluate_duplex_timing"
+                fixture = MER_SMOKE_GT if is_mer else FULL_DUPLEX_SMOKE_GT
+                source = root / "sources" / "example"
+                source.mkdir(parents=True)
+                shutil.copyfile(fixture, source / "sample.jsonl")
+                if is_mer:
+                    (source / "ds.jsonl").write_text(json.dumps({"supported_tasks": [task]}), encoding="utf-8")
+                    for audio in fixture.parent.glob("*.wav"):
+                        shutil.copyfile(audio, source / audio.name)
+                config = root / "config.yaml"
+                config.write_text(yaml.safe_dump({"data": {"datasets": str(root / "datasets")}}), encoding="utf-8")
+                env = {SOURCE_ROOT_ENV: str(source.parent), "SURE_EVAL_CONFIG": str(config)}
+                summary = root / "prepared.json"
+                prepare_args = ["prepare_sure_dataset.py", "--dataset", str(source), "--output", str(summary)]
+                with mock.patch.dict("os.environ", env), mock.patch.object(sys, "argv", prepare_args):
+                    manager = generation.DatasetManager(generation.Config.from_env())
+                    details = resolve_eval_input._dataset_details(manager, [str(source)], [], ENGINE_ROOT, model_task=task)
+                    self.assertEqual((details[0]["task"], details[0]["language"]), (task, "any"))
+                    self.assertEqual(prepare_sure_dataset.main(), 0)
+                    prepared = json.loads(summary.read_text(encoding="utf-8"))["prepared"][0]
+                    dataset = prepared["dataset"]
+                    self.assertEqual(prepared["task"], task)
+                    self.assertEqual(manager.download_and_convert(str(source), task=task), Path(prepared["jsonl_path"]))
+                package = manager.sure_dir / source.name
+                manifest = json.loads((package / "dataset_manifest.json").read_text(encoding="utf-8"))
+                projection = manifest["projections"][manifest["default_projection"]]
+                report = json.loads((package / projection["conversion_report"]).read_text(encoding="utf-8"))
+                self.assertEqual(report["validation"]["require_audio_exists"], is_mer)
+                self.assertEqual(report["num_output_records"], 2 if is_mer else 1)
                 model_dir = root / "model"
                 (model_dir / "artifacts").mkdir(parents=True)
                 server_py = model_dir / "fake_server.py"
-                server_py.write_text(FAKE_FULL_DUPLEX_MCP_SERVER, encoding="utf-8")
+                server_py.write_text(FAKE_STRUCTURED_MCP_SERVER, encoding="utf-8")
                 capture_path = root / "captured_request.json"
                 runtime_id = "sure-model-python-v1-test"
 
                 (model_dir / "config.yaml").write_text(
                     yaml.safe_dump(
                         {
-                            "name": "demo__full_duplex",
-                            "task": "FULL_DUPLEX",
+                            "name": f"demo__{task.lower()}",
+                            "task": task,
                             "server": {
                                 "protocol": "mcp",
                                 "command": [sys.executable, str(server_py)],
                                 "working_dir": ".",
-                                "env": {"CAPTURE_ARGS_PATH": str(capture_path)},
+                                "env": {"CAPTURE_ARGS_PATH": str(capture_path), "TOOL_NAME": tool},
                             },
                             "tools": [
                                 {
-                                    "name": "evaluate_duplex_timing",
+                                    "name": tool,
                                     "input_schema": {
                                         "type": "object",
                                         "properties": properties,
@@ -428,7 +542,7 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
                         {
                             "schema": "sure.onboard.runtime_inventory.v2",
                             "status": "ready",
-                            "model": {"name": "demo__full_duplex"},
+                            "model": {"name": f"demo__{task.lower()}"},
                             "policy": {
                                 "eval_runtime": "python",
                                 "host_python_fallback": False,
@@ -439,7 +553,7 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
                                 "runtime_id": runtime_id,
                                 "server_command": [sys.executable, str(server_py)],
                                 "working_dir": str(model_dir),
-                                "tool_names": ["evaluate_duplex_timing"],
+                                "tool_names": [tool],
                             },
                         }
                     ),
@@ -452,7 +566,7 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
                     "--model-dir",
                     str(model_dir),
                     "--dataset",
-                    "full_duplex_smoke",
+                    dataset,
                     "--run-dir",
                     str(run_dir),
                 ]
@@ -461,37 +575,33 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
                     mock.patch.dict(
                         "os.environ",
                         {
+                            **env,
                             "MODEL_PYTHON": sys.executable,
                             "SURE_EVAL_MODEL_RUNTIME_ID": runtime_id,
                             "SURE_EVAL_MODEL_WORKING_DIR": str(model_dir),
                         },
                     ),
-                    mock.patch.object(generation.Config, "from_env"),
-                    mock.patch.object(generation, "DatasetManager") as manager,
                     mock.patch("builtins.print"),
                 ):
-                    manager.return_value.expand_dataset_names.return_value = ["full_duplex_smoke"]
-                    manager.return_value.normalize_dataset_name.return_value = "full_duplex_smoke"
-                    manager.return_value.get_jsonl_path.return_value = FULL_DUPLEX_SMOKE_GT
                     generation.main()
 
                 captured = json.loads(capture_path.read_text(encoding="utf-8"))
                 received_args = captured["arguments"]
-                self.assertNotIn("audio_path", received_args)
-                if schema_variant == "timeline_jsonl_file":
+                if is_mer:
+                    self.assertEqual(Path(received_args["audio_path"]).parent, source)
+                elif schema_variant == "timeline_jsonl_file":
+                    self.assertNotIn("audio_path", received_args)
                     self.assertIn("timeline_jsonl", received_args)
-                    self.assertEqual(captured["timeline_jsonl_rows"], [fixture_sample])
+                    timeline, = captured["timeline_jsonl_rows"]
+                    self.assertEqual(timeline.pop("metadata")["source_dataset_root"], str(source))
+                    self.assertEqual(timeline, fixture_sample)
                 else:
+                    self.assertNotIn("audio_path", received_args)
                     self.assertEqual(received_args["user_segments"], fixture_sample["user_segments"])
                     self.assertEqual(received_args["duration"], fixture_sample["duration"])
 
-                pred_txt = run_dir / "predictions" / "full_duplex_smoke.txt"
-                validation = validate_prediction_file(
-                    _EvaluationManager(FULL_DUPLEX_SMOKE_GT),
-                    "full_duplex_smoke",
-                    pred_txt,
-                    True,
-                )
+                pred_txt = run_dir / "predictions" / f"{dataset}.txt"
+                validation = validate_prediction_file(manager, dataset, pred_txt, True)
                 self.assertTrue(validation["is_valid"], validation)
 
                 with (
@@ -504,9 +614,9 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
                     mock.patch.object(evaluation, "evaluation_child_environment", return_value={"PATH": ""}),
                 ):
                     eval_result = evaluation.evaluate_structured_prediction_file_external(
-                        _EvaluationManager(FULL_DUPLEX_SMOKE_GT),
+                        manager,
                         _SotaManager(),
-                        "full_duplex_smoke",
+                        dataset,
                         pred_txt,
                         engine_source="submodule",
                         engine_root=ENGINE_ROOT,
@@ -514,9 +624,9 @@ class FullDuplexInferenceArgumentsTests(unittest.TestCase):
                         device="cpu",
                         cache_dir=None,
                         timeout=60,
-                        metric_override="ird",
+                        metric_override="rmse" if is_mer else "ird",
                     )
-                self.assertAlmostEqual(eval_result["score"], 250.0, places=6)
+                self.assertAlmostEqual(eval_result["score"], 0.0 if is_mer else 250.0, places=6)
 
     def test_mer_bridge_rejects_swapped_prediction_music_id(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -650,8 +650,12 @@ def _fallback_default_metrics(task: str, language: str) -> list[str]:
     return [TEXT_DEFAULT_METRICS.get(task_upper, "accuracy")]
 
 
-def _default_metrics(task: str, language: str, engine_root: Path | None) -> list[str]:
+def _default_metrics(
+    task: str, language: str, engine_root: Path | None, sample: dict[str, Any] | None = None
+) -> list[str]:
     task_upper = task.upper()
+    if task_upper == "MER" and sample and "frame_time" in sample:
+        return ["dynamic_rmse"]
     if engine_root is not None:
         try:
             if task_upper in {"TTS", "VC"}:
@@ -748,18 +752,22 @@ def _dataset_details(
             source_name = ref.source_dataset_name
             version_id = ref.version_id
             dataset_task = _source_projection_task(model_task, requested_metrics, ref)
-            language = (read_source_language(ref) or "auto").lower()
+            default_language = "any" if dataset_task in {"MER", "FULL_DUPLEX"} else "auto"
+            language = (read_source_language(ref) or default_language).lower()
             source_supported_tasks = ref.supported_tasks
             jsonl_path = manager.jsonl_dir / (
                 manager.source_projection_name(ref.dataset_id, dataset_task) + ".jsonl"
             )
             manager.assert_source_projection(jsonl_path, ref)
+            if dataset_task == "MER" and not requested_metrics:
+                # Prefer the selected projection on replay. Before preparation only the source exists.
+                first_sample = _first_jsonl_sample(jsonl_path if jsonl_path.exists() else Path(ref.sample_jsonl))
         task = _effective_dataset_task(dataset_task, model_task, requested_metrics)
         if not task:
             task = "UNKNOWN"
         if not source_entry and not info and not jsonl_path.exists():
             raise _unresolved_dataset_error(requested_name, jsonl_path)
-        metrics = requested_metrics or _default_metrics(task, language, engine_root)
+        metrics = requested_metrics or _default_metrics(task, language, engine_root, first_sample)
         detail = {
             "name": dataset_name,
             "requested_name": requested_name,
@@ -812,7 +820,7 @@ def _dataset_details(
                 "jsonl_exists": jsonl_path.exists(),
                 "task": task,
                 "language": language,
-                "default_metrics": requested_metrics or _default_metrics(task, language, engine_root),
+                "default_metrics": requested_metrics or _default_metrics(task, language, engine_root, first_sample),
                 "source": info.get("source"),
                 "num_samples": info.get("num_samples") or _count_jsonl_rows(jsonl_path),
                 "display_name": info.get("display_name") or dataset_name,
