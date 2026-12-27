@@ -536,6 +536,30 @@ def smoke_arguments(run_dir: Path, input_schema: dict) -> dict:
     properties = input_schema.get("properties") if isinstance(input_schema.get("properties"), dict) else {}
     required = [name for name in input_schema.get("required", []) if isinstance(name, str)] if isinstance(input_schema.get("required"), list) else []
 
+    timeline_jsonl = sample.get("timeline_jsonl") if isinstance(sample.get("timeline_jsonl"), str) else ""
+    if timeline_jsonl:
+        timeline_record = {
+            key: sample[key]
+            for key in ("schema_version", "key", "time_unit", "time_origin", "duration", "user_segments", "metadata")
+            if key in sample
+        }
+        timeline_values: dict[str, Any] = {
+            "timeline_jsonl": timeline_jsonl,
+            "timeline": timeline_record,
+            **timeline_record,
+        }
+        if properties:
+            arguments = {name: timeline_values[name] for name in properties if name in timeline_values}
+            unedriven = [name for name in required if name not in arguments]
+            if unedriven:
+                raise ValueError(
+                    f"the fixture supplies no value for the required tool input(s) "
+                    f"{', '.join(unedriven)}; author {authored} with the arguments this tool takes"
+                )
+            if arguments:
+                return arguments
+        return {"timeline_jsonl": timeline_jsonl}
+
     def supplied(name: str) -> str:
         """The fixture value for a field name, or "" when it has none."""
         value = roles.get(name)

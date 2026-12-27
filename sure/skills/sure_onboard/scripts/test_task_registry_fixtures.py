@@ -33,6 +33,8 @@ class TaskRegistryFixtureTests(unittest.TestCase):
             "rir": "RIR.md",
             "tta": "TTA.md",
             "doa": "DOA.md",
+            "full_duplex": "FULL_DUPLEX.md",
+            "mer": "MER.md",
             "gr": "SPEECH_UNDERSTANDING.md",
         }
         for task, playbook in expected.items():

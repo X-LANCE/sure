@@ -32,6 +32,7 @@ from .source_resolver import (
     resolve_site_source_entry,
     source_default_task,
 )
+from sure.runtime.evaluation.task_registry import infer_sample_task
 
 logger = get_logger(__name__)
 
@@ -933,6 +934,137 @@ class DatasetManager:
                 skipped.append({"line": line_no, "reason": str(exc)})
         return rows, skipped, source_records
 
+    def _project_structured_rows(
+        self,
+        *,
+        sample_jsonl_path: Path,
+        raw_dir: Path,
+        task: str,
+        language: str,
+        dataset_label: str,
+        metadata_base: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        """Project MER audio labels or FULL_DUPLEX timelines without ASR transcription fields."""
+        rows: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        keys: set[str] = set()
+        music_frames: set[tuple[str, float | None]] = set()
+        dynamic: bool | None = None
+        with sample_jsonl_path.open(encoding="utf-8") as handle:
+            for line_no, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                    if not isinstance(record, dict):
+                        raise ValueError("expected a JSON object")
+                    key = self._source_identifier(record.get("key", record.get("sample_id")), "sample key")
+                    if key in keys:
+                        raise ValueError(f"duplicate sample key: {key!r}")
+                    metadata = record.get("metadata", {})
+                    if not isinstance(metadata, dict):
+                        raise ValueError("metadata must be an object")
+                    if task == "MER":
+                        fields = self._mer_source_fields(record, key, raw_dir, Path(metadata_base["source_dataset_root"]))
+                        frame = (fields["music_id"], fields.get("frame_time"))
+                        if frame in music_frames:
+                            raise ValueError(f"duplicate MER music_id/frame_time: {frame}")
+                        is_dynamic = "frame_time" in fields
+                        if dynamic is not None and dynamic != is_dynamic:
+                            raise ValueError("cannot mix static and dynamic MER samples")
+                        dynamic = is_dynamic
+                        music_frames.add(frame)
+                    else:
+                        fields = self._duplex_source_fields(record)
+                    keys.add(key)
+                    rows.append({
+                        "key": key,
+                        "dataset": dataset_label,
+                        "task": task,
+                        "language": record.get("language") or language,
+                        "metadata": {**metadata, **metadata_base},
+                        **fields,
+                    })
+                except ValueError as exc:
+                    skipped.append({"line": line_no, "reason": str(exc)})
+        return rows, skipped, len(rows) + len(skipped)
+
+    @staticmethod
+    def _source_identifier(value: Any, field: str) -> str:
+        if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
+            raise ValueError(f"missing or invalid {field}")
+        return str(value).strip()
+
+    @staticmethod
+    def _source_number(record: dict[str, Any], field: str) -> float:
+        value = record.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{field} must be a finite number")
+        return value
+
+    def _mer_source_fields(
+        self, record: dict[str, Any], key: str, raw_dir: Path, source_root: Path
+    ) -> dict[str, Any]:
+        attr = record.get("attribute") or {}
+        if not isinstance(attr, dict):
+            raise ValueError("attribute must be an object")
+        raw_path = attr.get("path") or record.get("audio") or record.get("path") or record.get("wav")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("missing MER audio path")
+        # Never replace a missing nested file with a different clip of the same name.
+        relative = Path(raw_path).expanduser()
+        audio = raw_dir / relative
+        if not audio.is_file() and not relative.is_absolute() and relative.parts[:1] == ("raws",):
+            audio = source_root / relative
+        if not audio.is_file():
+            raise ValueError(f"audio_not_found: {audio}")
+        if attr.get("size") is not None and str(attr["size"]) != str(audio.stat().st_size):
+            raise ValueError(f"audio_size_mismatch: {audio}")
+        # Dynamic sample keys identify frames, not songs.
+        default_id = None if "frame_time" in record else key
+        music_id = self._source_identifier(record.get("music_id", default_id), "music_id")
+        fields = {
+            "path": str(audio),
+            "audio": str(audio),
+            "music_id": music_id,
+            "valence": self._source_number(record, "valence"),
+            "arousal": self._source_number(record, "arousal"),
+        }
+        if "frame_time" in record:
+            frame_time = self._source_number(record, "frame_time")
+            if frame_time < 0:
+                raise ValueError("frame_time must be non-negative")
+            fields["frame_time"] = frame_time
+        return fields
+
+    def _duplex_source_fields(self, record: dict[str, Any]) -> dict[str, Any]:
+        clock = {"schema_version": 1, "time_unit": "seconds", "time_origin": "conversation_start"}
+        for field, expected in clock.items():
+            value = record.get(field, expected)
+            if type(value) is not type(expected) or value != expected:
+                raise ValueError(f"{field} must be {expected!r}")
+        duration = self._source_number(record, "duration")
+        if duration <= 0:
+            raise ValueError("duration must be positive")
+        segments = record.get("user_segments")
+        if not isinstance(segments, list) or not segments:
+            raise ValueError("user_segments must be a non-empty array")
+        ids: set[str] = set()
+        previous_end = 0.0
+        for segment in segments:
+            if not isinstance(segment, dict) or set(segment) != {"id", "start", "end"}:
+                raise ValueError("each user segment must contain only id, start and end")
+            segment_id = segment["id"]
+            if not isinstance(segment_id, str) or not segment_id.strip() or segment_id in ids:
+                raise ValueError("missing or duplicate user segment id")
+            ids.add(segment_id)
+            start = self._source_number(segment, "start")
+            end = self._source_number(segment, "end")
+            if not previous_end <= start < end <= duration:
+                raise ValueError(f"overlapping, unordered or out-of-range user segment: {segment_id}")
+            previous_end = end
+        return {**clock, "duration": duration, "user_segments": segments}
+
     def _copy_source_files(
         self,
         *,
@@ -969,6 +1101,10 @@ class DatasetManager:
             return "sv_embeddings_v1"
         if task == "SE":
             return "se_enhancement_v1"
+        if task == "MER":
+            return "mer_regression_v1"
+        if task == "FULL_DUPLEX":
+            return "full_duplex_timeline_v1"
         return f"{self._task_slug(task)}_readback_v1"
 
     def _convert_source_root_to_jsonl(self, ref: DatasetSourceRef, task: str | None = None) -> Path:
@@ -1001,9 +1137,7 @@ class DatasetManager:
             raise FileNotFoundError(f"source sample.jsonl not found: {sample_jsonl_path}")
         if not raw_dir.exists():
             raise FileNotFoundError(f"source raw_dir not found: {raw_dir}")
-        # Native projectors (ASR/KWS/LID/VAD/S2TT/SV/SE). Everything else is a
-        # readback projection of ASR-shaped rows (text as target, audio as path).
-        native_tasks = {"ASR", "KWS", "LID", "VAD", "S2TT", "SV", "SE"}
+        native_tasks = {"ASR", "KWS", "LID", "VAD", "S2TT", "SV", "SE", "MER", "FULL_DUPLEX"}
         source_meta = read_source_metadata(ref)
         # Keep S2TT discovery when caller passed ASR default but ds declares S2TT
         # and no multi-task intent is in play — only when task is still ASR and
@@ -1021,7 +1155,7 @@ class DatasetManager:
             # ponytail: open-ended readback for TTS/VC only; expand if more synth tasks land.
             raise ValueError(
                 f"source-root projection for task {task!r} is not implemented; "
-                f"supported tasks: ASR, KWS, LID, VAD, S2TT, SV, SE, TTS, VC"
+                f"supported tasks: ASR, KWS, LID, VAD, S2TT, SV, SE, MER, FULL_DUPLEX, TTS, VC"
             )
 
         ds_meta = self._load_single_json_object(ds_jsonl_path)
@@ -1029,7 +1163,7 @@ class DatasetManager:
             (((ds_meta.get("audio") or {}).get("speech") or {}).get("language")) or "auto"
         )
         translation_language = source_meta.get("translation_language") or ""
-        if task == "KWS" and language == "auto":
+        if task in {"KWS", "MER", "FULL_DUPLEX"} and language == "auto":
             language = "any"
         package_dir = self.sure_dir / ref.source_dataset_name
         projection_id = self._source_projection_id(task)
@@ -1044,7 +1178,16 @@ class DatasetManager:
         }
         # Readback (TTS/VC) reuses ASR-shaped row projection with task stamped.
         row_task = "ASR" if task in {"TTS", "VC"} else task
-        if task == "KWS":
+        if task in {"MER", "FULL_DUPLEX"}:
+            rows, skipped, source_records = self._project_structured_rows(
+                sample_jsonl_path=sample_jsonl_path,
+                raw_dir=raw_dir,
+                task=task,
+                language=language,
+                dataset_label=projection_name,
+                metadata_base=metadata_base,
+            )
+        elif task == "KWS":
             rows, skipped, source_records = self._project_kws_sample_rows(
                 sample_jsonl_path=sample_jsonl_path,
                 raw_dir=raw_dir,
@@ -1129,7 +1272,31 @@ class DatasetManager:
             source_payload=source_payload,
         )
 
-        if task == "KWS":
+        if task in {"MER", "FULL_DUPLEX"}:
+            fields = {
+                "key": "key|sample_id",
+                "task": f"constant:{task}",
+                "language": "row.language|ds.audio.speech.language|any",
+                "metadata": "row.metadata plus source provenance",
+            }
+            if task == "MER":
+                fields.update({
+                    "path": "attribute.path|audio|path|wav",
+                    "audio": "same as path",
+                    "music_id": "music_id (static only: defaults to key)",
+                    "valence": "valence",
+                    "arousal": "arousal",
+                    "frame_time": "frame_time (dynamic only)",
+                })
+            else:
+                fields.update({
+                    "schema_version": "schema_version|1",
+                    "time_unit": "time_unit|seconds",
+                    "time_origin": "time_origin|conversation_start",
+                    "duration": "duration",
+                    "user_segments": "user_segments",
+                })
+        elif task == "KWS":
             fields = {
                 "key": "key|sample_id",
                 "path": "attribute.path|path|audio|wav",
@@ -1212,7 +1379,28 @@ class DatasetManager:
             mapping_text = json.dumps(mapping, indent=2, ensure_ascii=False) + "\n"
         (projection_dir / "mapping.yaml").write_text(mapping_text, encoding="utf-8")
 
-        if task == "KWS":
+        if task == "MER":
+            io_contract = {
+                "task": task,
+                "input": {"primary_field": "path", "type": "audio_path", "required_fields": ["key", "path"]},
+                "output": {"prediction_format": "jsonl+tsv_projection", "required_fields": ["valence", "arousal"]},
+                "reference": {
+                    "required_fields": ["music_id", "valence", "arousal"],
+                    "optional_fields": ["frame_time"],
+                },
+            }
+        elif task == "FULL_DUPLEX":
+            io_contract = {
+                "task": task,
+                "input": {
+                    "type": "timeline_jsonl",
+                    "primary_field": "user_segments",
+                    "required_fields": ["key", "schema_version", "time_unit", "time_origin", "duration", "user_segments"],
+                },
+                "output": {"prediction_format": "jsonl+tsv_projection", "required_fields": ["system_segments"]},
+                "reference": {"required_fields": ["duration", "user_segments"]},
+            }
+        elif task == "KWS":
             io_contract = {
                 "task": "KWS",
                 "input": {
@@ -1326,8 +1514,8 @@ class DatasetManager:
             "field_mapping": mapping["fields"],
             "lossiness": "none",
             "validation": {
-                "require_audio_exists": True,
-                "check_size": True,
+                "require_audio_exists": task != "FULL_DUPLEX",
+                "check_size": task != "FULL_DUPLEX",
                 "check_md5": False,
             },
             "created_at": _utc_now(),
@@ -1634,12 +1822,16 @@ class DatasetManager:
                         first_sample = json.loads(line)
                         break
             sample_meta = first_sample.get("metadata") if isinstance(first_sample.get("metadata"), dict) else {}
+            inferred_task = infer_sample_task(first_sample) or None
+            inferred_language = first_sample.get("language")
+            if not inferred_language and inferred_task in {"MER", "FULL_DUPLEX"}:
+                inferred_language = "any"
             info = {
                 "name": existing_jsonl.stem,
                 "display_name": existing_jsonl.stem,
                 "config_name": existing_jsonl.stem,
-                "task": first_sample.get("task"),
-                "language": first_sample.get("language"),
+                "task": inferred_task,
+                "language": inferred_language,
                 "source": _normalized_source(
                     sample_meta.get("source") or first_sample.get("source") or "local_jsonl"
                 ),

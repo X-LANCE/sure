@@ -25,6 +25,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+for _parent in Path(__file__).resolve().parents:
+    if (_parent / "sure" / "runtime" / "evaluation" / "task_registry.py").is_file():
+        if str(_parent) not in sys.path:
+            sys.path.insert(0, str(_parent))
+        break
 
 from sure_eval.core.config import Config
 from sure_eval.core.logging import configure_logging, get_logger
@@ -32,6 +37,7 @@ from sure_eval.datasets import DatasetManager
 from sure_eval.evaluation.rps import EvaluationRecord, RPSManager
 from sure_eval.evaluation.sure_evaluator import SUREEvaluator
 from sure_eval.reports import SOTAManager
+from sure.runtime.evaluation.task_registry import infer_sample_task
 
 from protocol_writer import write_protocol_yaml as _write_protocol_yaml
 from resolve_evaluation_engine import resolve_engine_root
@@ -53,6 +59,12 @@ LOWER_IS_BETTER_METRICS = {
     "mer",
     "der",
     "cpwer",
+    "rmse",
+    "mae",
+    "dynamic_rmse",
+    "dynamic_mae",
+    "ird",
+    "fsed",
     "tts_wer",
     "tts_cer",
     "vc_wer",
@@ -73,6 +85,14 @@ LOWER_IS_BETTER_METRICS = {
     "rir_ipd_mae",
     "rir_doa_mae",
 }
+MER_ERROR_METRICS = frozenset({"rmse", "mae", "dynamic_rmse", "dynamic_mae"})
+FULL_DUPLEX_METRIC_UNITS = {
+    "ird": "ms",
+    "fsed": "ms",
+    "ert": "ms",
+    "eit": "ms",
+}
+NO_DIRECTION_METRICS = frozenset({"ert", "eit"})
 RIR_METRIC_UNITS = {
     "rir_npm": "dB",
     "rt30_mae": "s",
@@ -859,7 +879,7 @@ def evaluate_prediction_file_external(
         dataset_name=canonical_name,
     )
 
-    dataset_task = str(all_samples[0].get("task", "ASR")).upper()
+    dataset_task = infer_sample_task(all_samples[0], fallback="ASR")
     task = str(task_override or dataset_task).upper()
     language = str(all_samples[0].get("language", "auto"))
     requested_metric = metric_override or _metric_from_sota(
@@ -1051,7 +1071,7 @@ def evaluate_audio_prediction_file_external(
     all_samples = load_jsonl(jsonl_path)
     if not all_samples:
         raise ValueError(f"Dataset has no samples: {canonical_name}")
-    dataset_task = str(all_samples[0].get("task", "")).upper()
+    dataset_task = infer_sample_task(all_samples[0])
     task = str(task_override or dataset_task).upper()
     language = str(all_samples[0].get("language") or "en")
     requested_metric = metric_override or _metric_from_sota(
@@ -1163,6 +1183,19 @@ def evaluate_audio_prediction_file_external(
     }
 
 
+def _infer_row_task(row: dict[str, Any]) -> str:
+    return infer_sample_task(row)
+
+
+def _finite_number(value: Any, *, label: str) -> float:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{label} must be a finite number")
+    return numeric
+
+
 def evaluate_structured_prediction_file_external(
     dataset_manager: DatasetManager,
     sota_manager: SOTAManager,
@@ -1179,7 +1212,7 @@ def evaluate_structured_prediction_file_external(
     pipeline_id_override: str | None = None,
     task_override: str | None = None,
 ) -> dict[str, Any]:
-    """Bridge structured KWS, VAD, and SV predictions to engine-owned routes."""
+    """Bridge structured KWS, VAD, SV, MER, and FULL_DUPLEX predictions to engine-owned routes."""
 
     canonical_name = dataset_manager.normalize_dataset_name(dataset_name)
     jsonl_path = dataset_manager.get_jsonl_path(canonical_name)
@@ -1188,7 +1221,7 @@ def evaluate_structured_prediction_file_external(
     all_samples = load_jsonl(jsonl_path)
     if not all_samples:
         raise ValueError(f"Dataset has no samples: {canonical_name}")
-    dataset_task = str(all_samples[0].get("task", "")).upper()
+    dataset_task = _infer_row_task(all_samples[0])
     task = str(task_override or dataset_task).upper()
     language = str(all_samples[0].get("language") or "any")
     requested_metric = metric_override or _metric_from_sota(
@@ -1226,6 +1259,7 @@ def evaluate_structured_prediction_file_external(
     run_dir.mkdir(parents=True, exist_ok=True)
     task_upper = task.upper().replace("-", "_")
     output_rows: list[dict[str, Any]] = []
+    reference_rows: list[dict[str, Any]] = []
     for sample in samples:
         key = str(sample.get("key", ""))
         wrapper_row = structured_predictions[key]
@@ -1245,6 +1279,89 @@ def evaluate_structured_prediction_file_external(
             output_rows.append(
                 {"key": key, "result": {"embedding": embedding, "dimension": len(embedding)}}
             )
+        elif task_upper == "MER":
+            music_id = str(sample.get("music_id") or key).strip()
+            if not music_id:
+                raise ValueError(f"MER sample {key} is missing music_id")
+            for label_src, raw_mid in (
+                ("prediction", prediction.get("music_id")),
+                ("row", wrapper_row.get("music_id")),
+            ):
+                if raw_mid is not None and str(raw_mid).strip() != "":
+                    supplied_mid = str(raw_mid).strip()
+                    if supplied_mid != music_id:
+                        raise ValueError(
+                            f"MER sample {key} {label_src} music_id {supplied_mid!r} "
+                            f"does not match reference music_id {music_id!r}"
+                        )
+            ref_row: dict[str, Any] = {
+                "music_id": music_id,
+                "valence": _finite_number(sample.get("valence"), label=f"MER reference {key} valence"),
+                "arousal": _finite_number(sample.get("arousal"), label=f"MER reference {key} arousal"),
+            }
+            pred_row: dict[str, Any] = {
+                "music_id": music_id,
+                "valence": _finite_number(prediction.get("valence"), label=f"MER sample {key} valence"),
+                "arousal": _finite_number(prediction.get("arousal"), label=f"MER sample {key} arousal"),
+            }
+            if sample.get("frame_time") is not None:
+                ref_ft = _finite_number(sample.get("frame_time"), label=f"MER reference {key} frame_time")
+                if prediction.get("frame_time") is not None:
+                    pred_ft = _finite_number(
+                        prediction.get("frame_time"),
+                        label=f"MER sample {key} frame_time",
+                    )
+                    if not math.isclose(pred_ft, ref_ft, rel_tol=0.0, abs_tol=1e-9):
+                        raise ValueError(
+                            f"MER sample {key} prediction frame_time {pred_ft!r} "
+                            f"does not match reference frame_time {ref_ft!r}"
+                        )
+                ref_row["frame_time"] = ref_ft
+                pred_row["frame_time"] = ref_ft
+            reference_rows.append(ref_row)
+            output_rows.append(pred_row)
+        elif task_upper == "FULL_DUPLEX":
+            system_segments = prediction.get("system_segments")
+            if not isinstance(system_segments, list):
+                raise ValueError(f"FULL_DUPLEX sample {key} is missing a system_segments list")
+            raw_pred_key = prediction.get("key")
+            if raw_pred_key is not None and str(raw_pred_key).strip() != "":
+                supplied_key = str(raw_pred_key).strip()
+                if supplied_key != key:
+                    raise ValueError(
+                        f"FULL_DUPLEX sample {key} prediction key {supplied_key!r} "
+                        f"does not match reference key {key!r}"
+                    )
+            user_segments = sample.get("user_segments")
+            if not isinstance(user_segments, list) or not user_segments:
+                raise ValueError(f"FULL_DUPLEX reference {key} is missing a non-empty user_segments list")
+            duration = sample.get("duration")
+            if duration is None or isinstance(duration, bool) or not isinstance(duration, (int, float)):
+                raise ValueError(f"FULL_DUPLEX reference {key} is missing numeric duration")
+            schema_version = sample.get("schema_version", 1)
+            time_unit = str(sample.get("time_unit") or "seconds")
+            time_origin = str(sample.get("time_origin") or "conversation_start")
+            ref_row = {
+                "schema_version": schema_version,
+                "key": key,
+                "time_unit": time_unit,
+                "time_origin": time_origin,
+                "duration": duration,
+                "user_segments": user_segments,
+            }
+            if isinstance(sample.get("metadata"), dict):
+                ref_row["metadata"] = sample["metadata"]
+            pred_row = {
+                "schema_version": prediction.get("schema_version", schema_version),
+                "key": key,
+                "time_unit": str(prediction.get("time_unit") or time_unit),
+                "time_origin": str(prediction.get("time_origin") or time_origin),
+                "system_segments": system_segments,
+            }
+            if isinstance(prediction.get("metadata"), dict):
+                pred_row["metadata"] = prediction["metadata"]
+            reference_rows.append(ref_row)
+            output_rows.append(pred_row)
         else:
             raise ExternalEvaluationUnsupported(f"task {task!r} has no structured evaluation bridge")
 
@@ -1273,6 +1390,12 @@ def evaluate_structured_prediction_file_external(
                 + "\n"
                 for sample in samples
             ),
+            encoding="utf-8",
+        )
+    elif task_upper in {"MER", "FULL_DUPLEX"}:
+        reference_jsonl = run_dir / "reference.jsonl"
+        reference_jsonl.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in reference_rows),
             encoding="utf-8",
         )
 
@@ -1306,10 +1429,38 @@ def evaluate_structured_prediction_file_external(
     summary = external_payload["summary"]
     report = external_payload.get("report") or {}
     metric = str(summary.get("metric") or pipeline.get("metric") or requested_metric or "")
-    score = summary.get("score", report.get("score", 0.0))
-    rps = sota_manager.calculate_rps(
-        canonical_name, score, fallback_names=_source_fallback_names(jsonl_path)
-    )
+    score: Any = summary.get("score", report.get("score", 0.0))
+    measurement: dict[str, Any] = {}
+    score_is_measured = summary.get("score_is_measured")
+    measurement_status = summary.get("status")
+    sample_count = summary.get("sample_count")
+    if task_upper == "FULL_DUPLEX":
+        selected_detail = ((report.get("details") or {}).get("results") or {}).get(metric)
+        if isinstance(selected_detail, dict):
+            if sample_count is None:
+                sample_count = selected_detail.get("sample_count")
+            if measurement_status is None:
+                measurement_status = selected_detail.get("status")
+            if score_is_measured is None and sample_count is not None:
+                score_is_measured = int(sample_count) > 0
+        if score_is_measured is not None:
+            measurement["score_is_measured"] = bool(score_is_measured)
+        if sample_count is not None:
+            measurement["sample_count"] = int(sample_count)
+        if measurement_status is not None:
+            measurement["measurement_status"] = str(measurement_status)
+        if summary.get("measurement_protocol_status") is not None:
+            measurement["measurement_protocol_status"] = str(summary["measurement_protocol_status"])
+        if summary.get("warnings"):
+            measurement["warnings"] = list(summary["warnings"])
+    if score_is_measured is False:
+        measurement["compatibility_score"] = score
+        score = None
+        rps = None
+    else:
+        rps = sota_manager.calculate_rps(
+            canonical_name, score, fallback_names=_source_fallback_names(jsonl_path)
+        )
     return {
         "dataset": canonical_name,
         "jsonl_path": str(jsonl_path),
@@ -1327,6 +1478,8 @@ def evaluate_structured_prediction_file_external(
         "evaluation_backend": "external",
         "evaluator_version": "sure-evaluation",
         "pipeline_id": summary.get("pipeline_id") or pipeline.get("pipeline_id"),
+        **({"status": "no_events"} if score_is_measured is False else {}),
+        **({"measurement": measurement} if measurement else {}),
         "evaluation_context": {
             "backend": "sure-evaluation",
             "engine_source": engine_source,
@@ -1338,6 +1491,7 @@ def evaluate_structured_prediction_file_external(
             "external_output_dir": summary.get("output_dir"),
             "input_roles": sorted(required_roles),
             "requested_pipeline_id": pipeline_id_override,
+            **({"measurement": measurement} if measurement else {}),
         },
         "details": {"summary": summary, "report": report, "pipeline": pipeline},
     }
@@ -1365,7 +1519,7 @@ def evaluate_prediction_file(
         dataset_name=canonical_name,
     )
 
-    task = all_samples[0].get("task", "ASR")
+    task = infer_sample_task(all_samples[0], fallback="ASR")
     language = all_samples[0].get("language", "auto")
     metric = metric_override or _legacy_metric(sota_manager, canonical_name, task, language)
 
@@ -1454,8 +1608,17 @@ def _run_relative_artifact_path(path: str | Path, run_dir: Path) -> str:
         raise ValueError(f"artifact path must stay under the run root: {resolved_path}") from exc
 
 
-def _primary_result(metric: str, score: Any, report: dict[str, Any] | None = None) -> dict[str, Any]:
-    numeric_score = score if isinstance(score, (int, float)) and math.isfinite(float(score)) else None
+def _primary_result(
+    metric: str,
+    score: Any,
+    report: dict[str, Any] | None = None,
+    measurement: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    numeric_score = (
+        score
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(float(score))
+        else None
+    )
     result: dict[str, Any] = {"metric_name": metric, "score": numeric_score, "score_key": "score"}
     metric_name = str(metric).lower()
     if metric_name.endswith("wer") or metric_name in {"wer", "tts_wer", "vc_wer", "wer_canonical"}:
@@ -1482,6 +1645,23 @@ def _primary_result(metric: str, score: Any, report: dict[str, Any] | None = Non
     if metric_name in {"wv-mos", "utmos"}:
         result["mos"] = numeric_score
         result["score_key"] = "mos"
+    merged_measurement = dict(measurement) if isinstance(measurement, dict) else {}
+    if metric_name in FULL_DUPLEX_METRIC_UNITS and isinstance(report, dict):
+        selected_detail = ((report.get("details") or {}).get("results") or {}).get(metric_name)
+        if isinstance(selected_detail, dict):
+            sample_count = selected_detail.get("sample_count")
+            if "sample_count" not in merged_measurement and sample_count is not None:
+                merged_measurement["sample_count"] = int(sample_count)
+            if "measurement_status" not in merged_measurement and selected_detail.get("status") is not None:
+                merged_measurement["measurement_status"] = str(selected_detail["status"])
+            if "score_is_measured" not in merged_measurement and sample_count is not None:
+                merged_measurement["score_is_measured"] = int(sample_count) > 0
+            if merged_measurement.get("score_is_measured") is False:
+                merged_measurement.setdefault("compatibility_score", selected_detail.get("score", 0.0))
+                result["score"] = None
+    for key in ("score_is_measured", "sample_count", "measurement_status", "compatibility_score", "warnings"):
+        if key in merged_measurement and merged_measurement[key] is not None:
+            result[key] = merged_measurement[key]
     return result
 
 
@@ -1591,7 +1771,13 @@ def _dataset_metric_row(result: dict[str, Any]) -> dict[str, Any]:
         "num_samples": result.get("num_samples"),
         "rps": result.get("rps"),
         "evaluation_context": context,
-        "result": _primary_result(metric, result.get("score"), report=report),
+        "result": _primary_result(
+            metric,
+            result.get("score"),
+            report=report,
+            measurement=result.get("measurement") or context.get("measurement"),
+        ),
+        **({"status": result["status"]} if result.get("status") else {}),
         "pipeline": {
             "pipeline_id": pipeline_id,
             "route_id": context.get("route_id") or pipeline.get("route_id"),
@@ -1633,10 +1819,21 @@ def _is_lower_better_metric(metric: str) -> bool:
     return metric_name in LOWER_IS_BETTER_METRICS or metric_name.endswith(("wer", "cer", "der", "mer"))
 
 
+def _metric_higher_is_better(metric: str) -> bool | None:
+    metric_name = str(metric or "").lower()
+    if metric_name in NO_DIRECTION_METRICS:
+        return None
+    return not _is_lower_better_metric(metric_name)
+
+
 def _metric_unit(metric: str) -> str:
     metric_name = str(metric or "").lower()
     if metric_name in RIR_METRIC_UNITS:
         return RIR_METRIC_UNITS[metric_name]
+    if metric_name in FULL_DUPLEX_METRIC_UNITS:
+        return FULL_DUPLEX_METRIC_UNITS[metric_name]
+    if metric_name in MER_ERROR_METRICS:
+        return "score"
     if metric_name == "llm_judge":
         return "score"
     if _is_lower_better_metric(metric_name):
@@ -1650,15 +1847,27 @@ def _metric_unit(metric: str) -> str:
     return "score"
 
 
-def _metric_display(metric: str, score: Any) -> str:
-    if not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+def _metric_display(
+    metric: str,
+    score: Any,
+    *,
+    score_is_measured: bool | None = None,
+    measurement_status: str | None = None,
+) -> str:
+    if score_is_measured is False or measurement_status == "no_events":
+        return "N/A (no_events)"
+    if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(float(score)):
         return "N/A"
     metric_name = str(metric or "").lower()
     if metric_name in RIR_METRIC_UNITS:
         return f"{float(score):.6f} {RIR_METRIC_UNITS[metric_name]}"
+    if metric_name in FULL_DUPLEX_METRIC_UNITS:
+        return f"{float(score):.6f} {FULL_DUPLEX_METRIC_UNITS[metric_name]}"
+    if metric_name in MER_ERROR_METRICS:
+        return f"{float(score):.6f}"
     if _is_lower_better_metric(metric):
         return f"{float(score) * 100:.2f}%"
-    if str(metric).lower() == "llm_judge":
+    if metric_name == "llm_judge":
         return f"{float(score):.2f}/100"
     return f"{float(score):.6f}"
 
@@ -1690,7 +1899,13 @@ def _standard_report_row_v1(
     pipeline = row.get("pipeline") if isinstance(row.get("pipeline"), dict) else {}
     context = row.get("evaluation_context") if isinstance(row.get("evaluation_context"), dict) else {}
     metric = str(row.get("metric") or "")
-    score = _metric_score_from_payload_row(row)
+    result_payload = row.get("result") if isinstance(row.get("result"), dict) else {}
+    score_is_measured = result_payload.get("score_is_measured")
+    measurement_status = result_payload.get("measurement_status")
+    sample_count = result_payload.get("sample_count")
+    compatibility_score = result_payload.get("compatibility_score")
+    measurement_warnings = result_payload.get("warnings")
+    score = None if score_is_measured is False else _metric_score_from_payload_row(row)
     prediction_file = artifacts.get("prediction_file") or inputs.get("prediction_path") or ""
     pipeline_id = row.get("pipeline_id") or pipeline.get("pipeline_id") or context.get("pipeline_id")
     jsonl_path = inputs.get("jsonl_path") or row.get("jsonl_path") or validation.get("jsonl_path")
@@ -1741,18 +1956,28 @@ def _standard_report_row_v1(
                 "name": metric,
                 "score": score,
                 "unit": _metric_unit(metric),
-                "display": _metric_display(metric, score),
-                "higher_is_better": not _is_lower_better_metric(metric),
+                "display": _metric_display(
+                    metric,
+                    score,
+                    score_is_measured=score_is_measured,
+                    measurement_status=measurement_status,
+                ),
+                "higher_is_better": _metric_higher_is_better(metric),
                 # Counterpart of score_normalization in sample_reports/: this
                 # score comes out of the route, which normalizes both sides
                 # before scoring them over the whole corpus.
                 "score_normalization": "none" if context.get("judge") is not None else "pipeline",
+                **({"score_is_measured": bool(score_is_measured)} if score_is_measured is not None else {}),
+                **({"sample_count": int(sample_count)} if sample_count is not None else {}),
+                **({"measurement_status": str(measurement_status)} if measurement_status is not None else {}),
+                **({"compatibility_score": compatibility_score} if compatibility_score is not None else {}),
+                **({"warnings": list(measurement_warnings)} if measurement_warnings else {}),
                 **({"score_range": context["judge"]["score_range"]} if context.get("judge") is not None else {}),
                 **({"raw_score": context["judge"]["raw_score"],
                     "raw_score_range": context["judge"]["raw_score_range"],
                     "score_conversion": context["judge"]["score_conversion"]}
                    if context.get("judge") is not None else {}),
-                "score_key": (row.get("result") or {}).get("score_key") if isinstance(row.get("result"), dict) else "score",
+                "score_key": result_payload.get("score_key") or "score",
             },
             "baseline": None,
             "rps": _report_rps_payload(row.get("rps"), report_dataset_name),
@@ -1778,7 +2003,7 @@ def _standard_report_row_v1(
                 "report": artifacts.get("report"),
                 "pipeline_description": artifacts.get("pipeline_description"),
             },
-            "status": row.get("status") or ("success" if score is not None else "failed"),
+            "status": row.get("status") or ("no_events" if score_is_measured is False else ("success" if score is not None else "failed")),
         }
     )
 
@@ -1808,7 +2033,9 @@ def _peek_dataset_task_language(dataset_manager: DatasetManager, dataset_name: s
             if not line.strip():
                 continue
             row = json.loads(line)
-            return str(row.get("task", "")).upper(), str(row.get("language", "auto")).lower()
+            task_name = _infer_row_task(row)
+            default_lang = "any" if task_name in {"MER", "FULL_DUPLEX"} else "auto"
+            return task_name, str(row.get("language") or default_lang).lower()
     raise ValueError(f"Dataset has no samples: {dataset_name}")
 
 
@@ -2114,7 +2341,8 @@ def _legacy_result_from_payload_row(row: dict[str, Any], payload_path: Path) -> 
     metric = str(row.get("metric") or "")
     metric_result = row.get("result") if isinstance(row.get("result"), dict) else {}
     score = _score_from_payload_result(metric, metric_result)
-    if score is None:
+    is_unmeasured = metric_result.get("score_is_measured") is False
+    if score is None and not is_unmeasured:
         raise ValueError(f"merged v2 payload row is missing result.score for metric {metric}")
 
     pipeline = row.get("pipeline") if isinstance(row.get("pipeline"), dict) else {}
@@ -2133,7 +2361,22 @@ def _legacy_result_from_payload_row(row: dict[str, Any], payload_path: Path) -> 
         "task": row.get("task"),
         "language": row.get("language"),
         "metric": metric,
-        "score": score,
+        "score": None if is_unmeasured else score,
+        **({"status": row.get("status") or "no_events"} if is_unmeasured else {}),
+        **(
+            {
+                "measurement": {
+                    key: metric_result[key]
+                    for key in ("score_is_measured", "sample_count", "measurement_status", "compatibility_score", "warnings")
+                    if key in metric_result
+                }
+            }
+            if any(
+                key in metric_result
+                for key in ("score_is_measured", "sample_count", "measurement_status", "compatibility_score", "warnings")
+            )
+            else {}
+        ),
         "rps": row.get("rps"),
         "rps_is_unbounded": isinstance(row.get("rps"), float) and not math.isfinite(row["rps"]),
         "num_samples": row.get("num_samples") or metric_result.get("num_samples"),
@@ -2777,6 +3020,8 @@ def main() -> int:
             if args.record:
                 if result.get("metric") == "llm_judge":
                     raise ValueError("Judge results cannot be recorded against the legacy RPS baseline")
+                if (result.get("measurement") or {}).get("score_is_measured") is False or result.get("score") is None:
+                    raise ValueError("Unmeasured no_events results cannot be recorded against the legacy RPS baseline")
                 if not args.tool_name:
                     raise ValueError("--record requires --tool-name")
                 # Store the RPS this run reported; recalculating it would drop the source-name

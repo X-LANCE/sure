@@ -71,3 +71,22 @@ def io_contract_for_task(task: str) -> dict[str, Any]:
 
 def allows_empty_prediction(task: str) -> bool:
     return io_contract_for_task(task).get("allow_empty_prediction") is True
+
+
+def infer_sample_task(sample: dict[str, Any] | None, *, fallback: str = "") -> str:
+    """Infer an uppercase task label from a dataset sample row.
+
+    Explicit ``task`` values are returned uppercased without rewriting hyphens
+    (preserving legacy labels such as ``SA-ASR``). Taskless canonical rows for
+    ``FULL_DUPLEX`` and ``MER`` are detected from their required payload keys.
+    """
+    if isinstance(sample, dict):
+        explicit = str(sample.get("task") or "").strip()
+        if explicit:
+            return explicit.upper()
+        if "user_segments" in sample and "schema_version" in sample:
+            return "FULL_DUPLEX"
+        if "valence" in sample and "arousal" in sample:
+            return "MER"
+    fb = str(fallback or "").strip()
+    return fb.upper() if fb else ""

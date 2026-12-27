@@ -36,9 +36,12 @@ ANNOTATION_FIELDS = (
     "text",
     "segments",
     "speech_segments",
+    "user_segments",
     "label",
     "intent",
     "speaker_id",
+    "valence",
+    "arousal",
 )
 
 def load_json(path: Path) -> Any:
@@ -158,16 +161,17 @@ def main() -> int:
         # Match validate.py: the clean reference is never an SE input.
         input_fields = ("audio", "noisy_audio", "wav") if task == "se" else AUDIO_FIELDS
         audio = next((row.get(field) for field in input_fields if row.get(field)), None)
-        if not isinstance(audio, str) or not audio:
-            return fail(f"{gt_jsonl}:{line_no} must contain a non-empty audio/wav field")
-        audio_path = Path(audio)
-        if audio_path.is_absolute() or ".." in audio_path.parts:
-            return fail(f"{gt_jsonl}:{line_no} audio path must be relative and stay inside staged_dir")
-        resolved_audio = (gt_jsonl.parent / audio_path).resolve()
-        if not is_relative_child(resolved_audio, staged_dir):
-            return fail(f"{gt_jsonl}:{line_no} audio path escapes staged_dir: {audio}")
-        if not resolved_audio.exists():
-            return fail(f"{gt_jsonl}:{line_no} referenced audio does not exist: {audio}")
+        if task != "full_duplex" or audio:
+            if not isinstance(audio, str) or not audio:
+                return fail(f"{gt_jsonl}:{line_no} must contain a non-empty audio/wav field")
+            audio_path = Path(audio)
+            if audio_path.is_absolute() or ".." in audio_path.parts:
+                return fail(f"{gt_jsonl}:{line_no} audio path must be relative and stay inside staged_dir")
+            resolved_audio = (gt_jsonl.parent / audio_path).resolve()
+            if not is_relative_child(resolved_audio, staged_dir):
+                return fail(f"{gt_jsonl}:{line_no} audio path escapes staged_dir: {audio}")
+            if not resolved_audio.exists():
+                return fail(f"{gt_jsonl}:{line_no} referenced audio does not exist: {audio}")
         if task == "se" and (
             not isinstance(row.get("reference_audio"), str)
             or not row["reference_audio"].strip()

@@ -23,6 +23,7 @@ for _parent in Path(__file__).resolve().parents:
         sys.path.insert(0, str(_parent))
         break
 
+from sure.runtime.evaluation.task_registry import infer_sample_task
 from sure.runtime.prediction_payload import json_line
 
 
@@ -300,21 +301,25 @@ def _filter_import(
             continue  # missing is not empty: leave it for validation to report
         value = predictions.get(key, "")
         txt_rows.append(f"{key}\t{value}")
+        sample_task = task or infer_sample_task(sample)
+        sample_language = language or sample.get("language") or ("any" if sample_task in {"MER", "FULL_DUPLEX"} else "")
         row = dict(structured.get(key) or {})
         if not row:
             row = {
                 "key": key,
                 "dataset": dataset,
-                "task": task or sample.get("task"),
-                "language": language or sample.get("language"),
+                "task": sample_task,
+                "language": sample_language,
                 "prediction": {"text": value},
                 "normalized_prediction": value,
                 "raw_response": None,
             }
         row["key"] = key
         row.setdefault("dataset", dataset)
-        row.setdefault("task", task or sample.get("task"))
-        row.setdefault("language", language or sample.get("language"))
+        if not row.get("task"):
+            row["task"] = sample_task
+        if not row.get("language"):
+            row["language"] = sample_language
         jsonl_rows.append(row)
     dest_txt.parent.mkdir(parents=True, exist_ok=True)
     dest_txt.write_text("\n".join(txt_rows) + ("\n" if txt_rows else ""), encoding="utf-8")
@@ -341,8 +346,9 @@ def import_predictions(args: argparse.Namespace) -> dict[str, Any]:
         if not dataset or not source_txt.is_file():
             raise FileNotFoundError(f"missing source prediction txt for dataset={dataset}: {source_txt}")
         jsonl_path, samples = _dataset_samples(manager, dataset)
-        task = str(item.get("task") or (samples[0].get("task") if samples else ""))
-        language = str(item.get("language") or (samples[0].get("language") if samples else ""))
+        task = str(item.get("task") or (infer_sample_task(samples[0]) if samples else ""))
+        default_lang = "any" if task in {"MER", "FULL_DUPLEX"} else ""
+        language = str(item.get("language") or (samples[0].get("language") if samples else "") or default_lang)
         dest_txt = pred_dir / f"{dataset}.txt"
         dest_jsonl = pred_dir / f"{dataset}.jsonl"
         filtered = max_samples > 0 or source_jsonl is None or not source_jsonl.is_file()

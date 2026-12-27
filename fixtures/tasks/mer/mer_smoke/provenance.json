@@ -1,0 +1,64 @@
+{
+  "schema": "sure.fixture_provenance.v2",
+  "task": "mer",
+  "dataset": {
+    "repository": "X-LANCE/sure",
+    "revision": "synthetic MER smoke fixture",
+    "configuration": "mer_smoke",
+    "split": "test",
+    "license": "MIT",
+    "license_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/LICENSE",
+    "source_url": "https://github.com/X-LANCE/sure/tree/harness-tui-agent/fixtures/tasks/mer/mer_smoke",
+    "citation_url": "https://github.com/X-LANCE/sure/blob/harness-tui-agent/fixtures/tasks/mer/README.md",
+    "source_id": "sure_mer_smoke",
+    "metadata_sha256": "931785e637f6f75d6bec524f93d4c90c0518f0dd700bb4025d49565982355ba1",
+    "metadata_hash_basis": "canonical selected key/task/annotation projection"
+  },
+  "selection": {
+    "rule": "deterministic smoke subset with task-native labels and at most five inference samples",
+    "sample_ids": [
+      "mer_smoke_001",
+      "mer_smoke_002"
+    ]
+  },
+  "annotations": {
+    "source": "dataset metadata or deterministic fixture transform",
+    "ground_truth_path": "gt.jsonl",
+    "ground_truth_sha256": "99abd533858569e51a32905e06eaeb8b0b7aa4037633c9caa0332b8115444e48"
+  },
+  "transforms": [
+    {
+      "id": "source_media_copy",
+      "command": "copy source media bytes without modification; verify SHA-256"
+    }
+  ],
+  "files": [
+    {
+      "path": "mer_smoke_001.wav",
+      "roles": [
+        "audio"
+      ],
+      "sha256": "cb689cc9b13f06a72ffc4d1b0cdef1c2eec197c050c1d74742b2dbe67742f3af",
+      "transform_id": "source_media_copy",
+      "source_sha256": "cb689cc9b13f06a72ffc4d1b0cdef1c2eec197c050c1d74742b2dbe67742f3af"
+    },
+    {
+      "path": "mer_smoke_002.wav",
+      "roles": [
+        "audio"
+      ],
+      "sha256": "56a6ff6cbba852212292db241cc8604acddca56cc3d8d279050089f3aaa1a3b8",
+      "transform_id": "source_media_copy",
+      "source_sha256": "56a6ff6cbba852212292db241cc8604acddca56cc3d8d279050089f3aaa1a3b8"
+    },
+    {
+      "path": "gt.jsonl",
+      "roles": [
+        "ground_truth"
+      ],
+      "sha256": "99abd533858569e51a32905e06eaeb8b0b7aa4037633c9caa0332b8115444e48",
+      "source_sha256": "99abd533858569e51a32905e06eaeb8b0b7aa4037633c9caa0332b8115444e48",
+      "transform_id": "source_media_copy"
+    }
+  ]
+}

@@ -23,6 +23,7 @@ else:
 
 import generate_predictions_via_server as generation
 from finalize_result_bundle import localize_prediction_row
+from sure.runtime.evaluation.task_registry import infer_sample_task
 from validate_prediction_files import _load_predictions, _load_structured_predictions, _task_contract_violations
 
 
@@ -142,9 +143,10 @@ def _valid_records(
         normalized = row.get("normalized_prediction")
         if not isinstance(normalized, str):
             continue
-        if not normalized.strip() and not generation._empty_prediction_allowed(str(expected[key].get("task") or "")):
+        expected_task = infer_sample_task(expected[key], fallback="ASR")
+        if not normalized.strip() and not generation._empty_prediction_allowed(expected_task):
             continue
-        if generation._normalize_task(row.get("task")) != generation._normalize_task(expected[key].get("task", "ASR")):
+        if generation._normalize_task(row.get("task")) != generation._normalize_task(expected_task):
             raise ValueError(f"Prediction task disagrees with the dataset: {key}")
         for field in ("audio_path", "annotation_path"):
             raw = (row.get("prediction") or {}).get(field)
@@ -308,7 +310,7 @@ def _dataset_steps(ctx: Any, dataset: str, payload: dict[str, Any]) -> Generator
         raise ValueError("Dataset sample scope or Workers changed after planning")
     model_config = generation._load_yaml(ctx.model_dir / "config.yaml")
     samples = [{**sample, "task": generation._effective_generation_task(
-        str(sample.get("task", "ASR")), model_config, generation._split_metrics(ctx.metrics),
+        infer_sample_task(sample), model_config, generation._split_metrics(ctx.metrics),
     )} for sample in samples]
     keys = [str(sample.get("key") or "") for sample in samples]
     if len(set(keys)) != len(keys) or any(not key or any(char in key for char in "\r\n\t") for key in keys):
@@ -557,8 +559,9 @@ def _publish(ctx: Any, dataset: str, samples: list[dict[str, Any]], records: dic
              default: dict[str, Any], row_status: dict[str, Any], report: dict[str, Any]) -> None:
     prediction_dir = ctx.run_dir / "predictions"
     prediction_dir.mkdir(exist_ok=True)
-    sample_task = str(samples[0].get("task", "ASR")) if samples else "ASR"
-    language = str(samples[0].get("language", "")) if samples else ""
+    sample_task = infer_sample_task(samples[0], fallback="ASR") if samples else "ASR"
+    default_lang = "any" if sample_task in {"MER", "FULL_DUPLEX"} else ""
+    language = str(samples[0].get("language") or default_lang) if samples else ""
     generation._write_prediction_snapshots(
         samples=samples, prediction_path=prediction_dir / f"{dataset}.txt",
         structured_prediction_path=prediction_dir / f"{dataset}.jsonl",

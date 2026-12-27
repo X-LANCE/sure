@@ -30,7 +30,12 @@ for _parent in Path(__file__).resolve().parents:
         sys.path.insert(0, str(_parent))
         break
 
-from sure.runtime.evaluation.task_registry import allows_empty_prediction, normalize_task, task_profile
+from sure.runtime.evaluation.task_registry import (
+    allows_empty_prediction,
+    infer_sample_task,
+    normalize_task,
+    task_profile,
+)
 
 configure_logging(level="INFO")
 logger = get_logger(__name__)
@@ -170,6 +175,22 @@ def _valid_kws_prediction(prediction: dict[str, Any]) -> bool:
     return isinstance(prediction.get("events", []), list)
 
 
+def _sample_task(row: dict[str, Any], sample: dict[str, Any]) -> str:
+    explicit = str(row.get("task") or "").strip()
+    if explicit:
+        return normalize_task(explicit)
+    inferred = infer_sample_task(sample)
+    return normalize_task(inferred) if inferred else ""
+
+
+def _finite_numeric(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def _task_contract_violations(
     samples: list[dict[str, Any]],
     structured: dict[str, dict[str, Any]],
@@ -181,12 +202,45 @@ def _task_contract_violations(
     sample_by_key = {str(sample.get("key", "")): sample for sample in samples}
     for key, row in structured.items():
         sample = sample_by_key.get(key, {})
-        task = normalize_task(str(row.get("task") or sample.get("task") or ""))
+        task = _sample_task(row, sample)
         prediction = row.get("prediction") if isinstance(row.get("prediction"), dict) else {}
         normalized = str(row.get("normalized_prediction") or "")
         if task == "kws":
             if not _valid_kws_reference(sample) or not _valid_kws_prediction(prediction):
                 violations.append(key)
+            continue
+        if task == "mer":
+            if not (_finite_numeric(prediction.get("valence")) and _finite_numeric(prediction.get("arousal"))):
+                violations.append(key)
+                continue
+            expected_music_id = str(sample.get("music_id") or key).strip()
+            raw_pred_music_id = prediction.get("music_id")
+            if raw_pred_music_id is not None and str(raw_pred_music_id).strip() != "":
+                if str(raw_pred_music_id).strip() != expected_music_id:
+                    violations.append(key)
+                    continue
+            raw_row_music_id = row.get("music_id")
+            if raw_row_music_id is not None and str(raw_row_music_id).strip() != "":
+                if str(raw_row_music_id).strip() != expected_music_id:
+                    violations.append(key)
+                    continue
+            if sample.get("frame_time") is not None and prediction.get("frame_time") is not None:
+                if not _finite_numeric(prediction.get("frame_time")) or not _finite_numeric(sample.get("frame_time")):
+                    violations.append(key)
+                    continue
+                if not math.isclose(float(prediction["frame_time"]), float(sample["frame_time"]), rel_tol=0.0, abs_tol=1e-9):
+                    violations.append(key)
+                    continue
+            continue
+        if task == "full_duplex":
+            if not isinstance(prediction.get("system_segments"), list):
+                violations.append(key)
+                continue
+            raw_pred_key = prediction.get("key")
+            if raw_pred_key is not None and str(raw_pred_key).strip() != "":
+                if str(raw_pred_key).strip() != key:
+                    violations.append(key)
+                    continue
             continue
         try:
             contract = task_profile(task)["io_contract"]
@@ -247,7 +301,7 @@ def _text_prediction_contract_violations(
         if key not in predictions or predictions[key].strip():
             continue
         try:
-            empty_is_scoreable = allows_empty_prediction(str(sample.get("task") or ""))
+            empty_is_scoreable = allows_empty_prediction(_sample_task({}, sample))
         except ValueError:
             violations.append(key)
             continue
@@ -285,7 +339,7 @@ def validate_prediction_file(
     )
     structured_key_set = set(structured_predictions.keys())
     structured_required = any(
-        normalize_task(str(sample.get("task") or "")) in {"kws", "rir"}
+        normalize_task(infer_sample_task(sample)) in {"kws", "rir", "mer", "full_duplex"}
         for sample in samples
     )
     structured_missing_keys = (

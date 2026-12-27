@@ -13,9 +13,11 @@ const taskSources = {
 	asr: "librispeech",
 	classification: "librispeech",
 	doa: "librispeech",
+	full_duplex: "sure_full_duplex_smoke",
 	lid: ["librispeech", "aishell1"],
 	gr: "librispeech",
 	kws: "librispeech",
+	mer: "sure_mer_smoke",
 	rir: "sure_rir_smoke",
 	s2tt: "covost2",
 	sa_asr: "librispeech",
@@ -163,7 +165,7 @@ for (const [task, profile] of Object.entries(profiles.tasks)) {
 			if (!(error instanceof Error) || !error.message.includes("ENOENT")) throw error;
 		}
 	}
-	if (task === "rir" || task === "tta") {
+	if (task === "rir" || task === "tta" || task === "full_duplex" || task === "mer") {
 		payload.files.push({
 			path: "gt.jsonl",
 			roles: ["ground_truth"],

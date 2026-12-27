@@ -47,9 +47,12 @@ ANNOTATION_FIELDS = (
     "text",
     "segments",
     "speech_segments",
+    "user_segments",
     "label",
     "intent",
     "speaker_id",
+    "valence",
+    "arousal",
 )
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -145,20 +148,24 @@ def load_samples(source_dir: Path, task: str = "") -> list[dict[str, Any]]:
         # Match validate.py: the clean reference is never an SE input.
         input_fields = ("audio", "noisy_audio", "wav") if task == "se" else AUDIO_FIELDS
         audio = next((row.get(field) for field in input_fields if row.get(field)), None)
-        if not isinstance(audio, str) or not audio:
-            raise ValueError(f"{gt}:{line_no} must contain a non-empty relative audio/wav field")
-        audio_path = Path(audio)
-        if audio_path.is_absolute() or ".." in audio_path.parts:
-            raise ValueError(f"{gt}:{line_no} audio path must be relative and stay inside the fixture directory")
-        if not (source_dir / audio_path).exists():
-            raise FileNotFoundError(f"Fixture audio referenced by {gt}:{line_no} does not exist: {audio}")
+        audio_path: Path | None = None
+        if task == "full_duplex" and not audio:
+            audio = None
+        else:
+            if not isinstance(audio, str) or not audio:
+                raise ValueError(f"{gt}:{line_no} must contain a non-empty relative audio/wav field")
+            audio_path = Path(audio)
+            if audio_path.is_absolute() or ".." in audio_path.parts:
+                raise ValueError(f"{gt}:{line_no} audio path must be relative and stay inside the fixture directory")
+            if not (source_dir / audio_path).exists():
+                raise FileNotFoundError(f"Fixture audio referenced by {gt}:{line_no} does not exist: {audio}")
         if task == "se" and (
             not isinstance(row.get("reference_audio"), str)
             or not row["reference_audio"].strip()
             or row["reference_audio"] == audio
         ):
             raise ValueError(f"{gt}:{line_no} SE requires a distinct clean reference_audio")
-        key = row.get("key") or row.get("id") or audio_path.stem
+        key = row.get("key") or row.get("id") or (audio_path.stem if audio_path is not None else f"row_{line_no}")
         annotation_fields = [field for field in ANNOTATION_FIELDS if field in row]
         if task == "se":
             annotation_fields.append("reference_audio")
@@ -182,11 +189,17 @@ def load_samples(source_dir: Path, task: str = "") -> list[dict[str, Any]]:
             audio_roles[field] = str((source_dir / role_path).resolve())
         sample = {
             "key": str(key),
-            "audio": audio,
-            "audio_path": str((source_dir / audio_path).resolve()),
             "annotation_fields": annotation_fields,
             "audio_roles": audio_roles,
         }
+        if audio is not None and audio_path is not None:
+            sample["audio"] = audio
+            sample["audio_path"] = str((source_dir / audio_path).resolve())
+        if task == "full_duplex":
+            sample["timeline_jsonl"] = str(gt.resolve())
+            for field in ("schema_version", "time_unit", "time_origin", "duration", "user_segments", "metadata"):
+                if field in row:
+                    sample[field] = row[field]
         if isinstance(row.get("duration_sec"), (int, float)):
             sample["duration_sec"] = row["duration_sec"]
         if isinstance(row.get("sample_rate"), (int, float)):

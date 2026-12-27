@@ -26,6 +26,10 @@ configure_logging(level="INFO")
 logger = get_logger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from sure.runtime.evaluation.task_registry import infer_sample_task
+
 CAPABILITY_PATH = REPO_ROOT / "sure" / "runtime" / "evaluation" / "engine-capabilities.generated.json"
 
 
@@ -86,8 +90,9 @@ def _materialize_one(
             handle.write(f"{sample.get('key', '')}\t\n")
 
     info = dataset_manager.get_info(canonical_name) or {}
-    task = samples[0].get("task", info.get("task"))
-    language = samples[0].get("language", info.get("language"))
+    task = infer_sample_task(samples[0], fallback=str(info.get("task") or "")) or None
+    default_lang = "any" if task in {"MER", "FULL_DUPLEX"} else None
+    language = samples[0].get("language") or info.get("language") or default_lang
     metric = sota_manager.get_metric(canonical_name) or _default_metric(task, language)
 
     return {

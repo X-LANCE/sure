@@ -26,6 +26,7 @@ for _parent in Path(__file__).resolve().parents:
         sys.path.insert(0, str(_parent))
         break
 
+from sure.runtime.evaluation.task_registry import infer_sample_task
 from sure.site.loader import load_site_policy
 
 _configured_policy = load_site_policy()
@@ -39,10 +40,14 @@ _SOURCE_KEY_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")  # the allowed_source_roots
 _SOURCE_TASK_ALIASES = {
     "asr": "ASR",
     "classification": "CLASSIFICATION",
+    "full-duplex": "FULL_DUPLEX",
+    "full_duplex": "FULL_DUPLEX",
     "gr": "GR",
     "kws": "KWS",
     "lid": "LID",
     "language_identification": "LID",
+    "mer": "MER",
+    "music_emotion_recognition": "MER",
     "spoken_language_identification": "LID",
     "s2tt": "S2TT",
     "sa-asr": "SA-ASR",
@@ -375,6 +380,9 @@ def _sample_annotation_task(sample: dict[str, object]) -> str:
     sample_task = _normalize_source_task(sample.get("task"))
     if sample_task:
         return sample_task
+    inferred = _normalize_source_task(infer_sample_task(sample))
+    if inferred:
+        return inferred
 
     annotations = sample.get("annotation")
     if not isinstance(annotations, list):
