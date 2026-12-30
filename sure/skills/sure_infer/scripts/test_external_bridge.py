@@ -386,5 +386,72 @@ class BridgePipeEncodingTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["note"], "今日は")
 
 
+def _fake_asr_publish_engine(root: Path, *, tamper: bool = False) -> Path:
+    import hashlib
+
+    package = root / "src" / "sure_eval" / "evaluation"
+    package.mkdir(parents=True)
+    (root / "src" / "sure_eval" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "cli_adapters.py").write_text(
+        "import hashlib, json\n"
+        "from pathlib import Path\n"
+        "def build_pipeline_spec(task, language=None, metric=None, pipeline_id=None):\n"
+        "    return {'task': task}\n"
+        "def run_pipeline_spec(pipeline, **kwargs):\n"
+        "    out = Path(kwargs['output_dir'])\n"
+        "    tx = 'tx-1'\n"
+        "    snap = out / '.asr_transactions' / tx\n"
+        "    snap.mkdir(parents=True)\n"
+        "    report = {'pipeline_id': 'p', 'details': {'derived_metrics': {'ser': {'score': 0.0}}}}\n"
+        "    (snap / 'report.json').write_text(json.dumps(report), encoding='utf-8')\n"
+        "    (snap / 'pipeline_description.json').write_text('{}', encoding='utf-8')\n"
+        "    files = {}\n"
+        "    for name in ('report.json', 'pipeline_description.json'):\n"
+        "        data = (snap / name).read_bytes()\n"
+        "        files[name] = {'size_bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}\n"
+        "    manifest = {'schema': 'sure.asr.outputs.v1', 'status': 'completed', 'transaction_id': tx, 'files': files}\n"
+        "    (snap / 'asr_outputs.json').write_text(json.dumps(manifest), encoding='utf-8')\n"
+        + (
+            "    (snap / 'report.json').write_text('{}', encoding='utf-8')\n"
+            if tamper
+            else ""
+        )
+        + "    return {'status': 'ok', 'report_path': str(snap / 'report.json'),\n"
+        "            'transaction_id': tx, 'asr_publish': {'transaction_id': tx, 'snapshot_dir': str(snap),\n"
+        "            'manifest_path': str(snap / 'asr_outputs.json'), 'report_path': str(snap / 'report.json')}}\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+class AsrSnapshotBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        original = ep._evaluation_python
+        ep._evaluation_python = lambda _root: sys.executable
+        self.addCleanup(setattr, ep, "_evaluation_python", original)
+
+    def test_uses_snapshot_manifest_and_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            engine = _fake_asr_publish_engine(Path(directory))
+            payload = ep._run_external_pipeline(
+                engine_root=engine,
+                request={"task": "ASR", "language": "en", "output_dir": str(engine / "out")},
+                timeout=120,
+            )
+        self.assertEqual(payload["manifest"]["status"], "completed")
+        self.assertEqual(payload["manifest"]["transaction_id"], "tx-1")
+
+    def test_rejects_snapshot_digest_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            engine = _fake_asr_publish_engine(Path(directory), tamper=True)
+            with self.assertRaises(RuntimeError):
+                ep._run_external_pipeline(
+                    engine_root=engine,
+                    request={"task": "ASR", "language": "en", "output_dir": str(engine / "out")},
+                    timeout=120,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

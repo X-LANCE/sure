@@ -6,7 +6,7 @@
     "speech_enhancement": "se"
   },
   "engine": {
-    "commit": "ab81275015df005687153a4e099f82d84c3ce7c1",
+    "commit": "6e3ac5cbbb264634609d473390f36c9ad793eae2",
     "path": "sure/external/sure-evaluation"
   },
   "schema": "sure.engine_capabilities.v1",

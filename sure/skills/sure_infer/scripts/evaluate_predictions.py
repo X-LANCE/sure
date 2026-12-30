@@ -780,6 +780,7 @@ def _run_external_pipeline(
         env["CUDA_VISIBLE_DEVICES"] = ""
 
     code = r"""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -810,11 +811,42 @@ summary = run_pipeline_spec(
     device=request.get("device") or "cuda",
     cache_dir=request.get("cache_dir"),
 )
+publish = summary.get("asr_publish") if isinstance(summary.get("asr_publish"), dict) else {}
 report_path_value = summary.get("report_path")
 report_path = Path(report_path_value) if report_path_value else None
 report = json.loads(report_path.read_text(encoding="utf-8")) if report_path and report_path.is_file() else None
 manifest_path = Path(request["output_dir"]) / "asr_outputs.json"
-manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+if publish:
+    transaction_id = str(publish.get("transaction_id") or summary.get("transaction_id") or "")
+    snapshot = Path(str(publish.get("snapshot_dir") or ""))
+    if not transaction_id or not snapshot.is_dir():
+        raise RuntimeError("ASR publish metadata is missing transaction_id or snapshot directory")
+    snapshot_manifest_path = Path(str(publish.get("manifest_path") or snapshot / "asr_outputs.json"))
+    if not snapshot_manifest_path.is_file():
+        raise RuntimeError(f"ASR snapshot manifest is missing: {snapshot_manifest_path}")
+    manifest = json.loads(snapshot_manifest_path.read_text(encoding="utf-8"))
+    if str(manifest.get("status") or "") != "completed":
+        raise RuntimeError(f"ASR snapshot manifest is not completed: {manifest.get('status')!r}")
+    if str(manifest.get("transaction_id") or "") != transaction_id:
+        raise RuntimeError("ASR snapshot manifest transaction_id does not match publish metadata")
+    files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    if not files:
+        raise RuntimeError("ASR snapshot manifest lists no files")
+    for name, expected in files.items():
+        candidate = snapshot / name
+        if candidate.parent != snapshot or not candidate.is_file():
+            raise RuntimeError(f"ASR snapshot file is missing: {name}")
+        if candidate.stat().st_size != expected.get("size_bytes"):
+            raise RuntimeError(f"ASR snapshot file size mismatch: {name}")
+        if hashlib.sha256(candidate.read_bytes()).hexdigest() != expected.get("sha256"):
+            raise RuntimeError(f"ASR snapshot file digest mismatch: {name}")
+    report_path = snapshot / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    manifest_path = snapshot_manifest_path
+elif manifest_path.is_file():
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+else:
+    manifest = {}
 print(json.dumps({"pipeline": pipeline, "summary": summary, "report": report, "manifest": manifest}, ensure_ascii=False))
 """
 
@@ -1047,6 +1079,8 @@ def evaluate_prediction_file_external(
             "status": str(summary.get("sample_scores_status") or manifest.get("sample_scores_status") or ""),
             "count": summary.get("sample_scores_count", manifest.get("sample_scores_count")),
             "path": summary.get("sample_scores_path") or "",
+            "transaction_id": summary.get("transaction_id"),
+            "snapshot_dir": (summary.get("asr_publish") or {}).get("snapshot_dir"),
         },
         "details": {
             "summary": summary,
