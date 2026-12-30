@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-from asr_ser_validation import validate_publish_snapshot
-
 import argparse
 import hashlib
 import json
@@ -35,6 +33,7 @@ from import_prediction_source import import_predictions
 from evaluation_capabilities import default_metrics_for_task_language
 from generate_report_snapshot import build_snapshot
 from resolve_evaluation_engine import git_environment, git_repo_root, resolve_engine_root
+from asr_ser_validation import validate_publish_snapshot
 from resolve_prediction_source import (
     APPROVED_MODELS_ROOT,
     APPROVED_RESULTS_ROOT,

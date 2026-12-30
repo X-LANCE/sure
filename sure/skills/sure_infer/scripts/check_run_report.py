@@ -22,6 +22,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 from materialize_finish_manifest import SUCCESS_STATUSES, materialize_finish_manifest
 from asr_ser_validation import (
     is_transcript_asr_result,
