@@ -160,6 +160,7 @@ const COPIED_SCRIPTS = [
 	"resolve_evaluation_engine.py",
 	"check_run_report.py",
 	"materialize_finish_manifest.py",
+	"asr_ser_validation.py",
 ];
 
 const SAVED_ENV = {
