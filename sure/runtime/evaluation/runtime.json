@@ -3,8 +3,8 @@
   "runtime_version": "root-v1",
   "materialization_version": 5,
   "python": "3.11",
-  "engine_commit": "f40e94b315ccc61f42001077614a576d801febc0",
-  "engine_pyproject_sha256": "6ecfb7b9cc4119e165473a67d6abd7811399bd316b30973643fce1075ccedf47",
+  "engine_commit": "b730e88dca06edd0d9d8911bc10c86ed1ab26438",
+  "engine_pyproject_sha256": "757fa58f8448ca4e7ecaf1395ccc28a0db44f71715fc021a0e802f3b4fab54e0",
   "lock_file": "requirements.lock.txt",
   "required_imports": [
     "regex",
