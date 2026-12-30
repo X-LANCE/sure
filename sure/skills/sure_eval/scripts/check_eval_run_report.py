@@ -32,6 +32,12 @@ from sure.site.loader import load_site_policy
 INFER_SCRIPTS = HARNESS_ROOT / "sure" / "skills" / "sure_infer" / "scripts"
 sys.path.insert(0, str(INFER_SCRIPTS))
 from resolve_evaluation_engine import git_environment, git_repo_root, resolve_engine_root
+from asr_ser_validation import (
+    is_transcript_asr_result,
+    validate_publish_snapshot,
+    validate_sample_report_file,
+    validate_ser_object,
+)
 
 LOCAL_RESULTS_ROOT = (HARNESS_ROOT / "sure" / "results").resolve()
 SOURCE_KINDS = {"approved_nfs_results", "local_infer_run"}
@@ -193,6 +199,132 @@ def _engine_commit(root: Path) -> str:
     return completed.stdout.strip()
 
 
+def _validate_asr_ser(
+    evaluation: dict[str, Any],
+    run_report: dict[str, Any],
+    artifact_paths: dict[str, Path],
+    run_dir: Path,
+) -> list[str]:
+    errors: list[str] = []
+    results = evaluation.get("results") if isinstance(evaluation.get("results"), list) else []
+    payload_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for index, row in enumerate(results):
+        if not isinstance(row, dict):
+            continue
+        key = (
+            str(row.get("dataset") or ""),
+            str(row.get("metric") or ""),
+            str(row.get("pipeline_id") or ""),
+        )
+        payload_by_key[key] = row
+        sample_scores = row.get("sample_scores") if isinstance(row.get("sample_scores"), dict) else {}
+        snapshot = sample_scores.get("snapshot_dir")
+        if snapshot:
+            errors.extend(
+                validate_publish_snapshot(
+                    {
+                        "transaction_id": sample_scores.get("transaction_id"),
+                        "snapshot_dir": snapshot,
+                    },
+                    label=f"results[{index}].asr_publish",
+                )
+            )
+        derived = row.get("derived_metrics") if isinstance(row.get("derived_metrics"), dict) else {}
+        ser = derived.get("ser")
+        if is_transcript_asr_result(row):
+            if ser is None:
+                errors.append(
+                    f"results[{index}] is a transcript ASR result but has no derived_metrics.ser"
+                )
+            else:
+                errors.extend(validate_ser_object(ser, label=f"results[{index}].derived_metrics.ser"))
+                artifacts = row.get("artifacts") if isinstance(row.get("artifacts"), dict) else {}
+                sample_report = artifacts.get("sample_report")
+                if sample_report:
+                    sample_path = Path(str(sample_report))
+                    if not sample_path.is_absolute():
+                        sample_path = run_dir / sample_path
+                    errors.extend(
+                        validate_sample_report_file(
+                            sample_path,
+                            ser,
+                            label=f"results[{index}].sample_report",
+                            expected_count=(row.get("sample_scores") or {}).get("count"),
+                            root=run_dir,
+                        )
+                    )
+                else:
+                    errors.append(f"results[{index}] is a transcript ASR result without a sample_report artifact")
+        elif ser is not None:
+            errors.extend(validate_ser_object(ser, label=f"results[{index}].derived_metrics.ser"))
+    # Cross-check report.jsonl rows and the run summary.
+    report_rows_path = artifact_paths["report_jsonl"]
+    if report_rows_path.is_file():
+        for line_number, line in enumerate(
+            report_rows_path.read_text(encoding="utf-8").splitlines(), 1
+        ):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            key = (
+                str(row.get("dataset", {}).get("name") if isinstance(row.get("dataset"), dict) else ""),
+                str(row.get("metric", {}).get("name") if isinstance(row.get("metric"), dict) else ""),
+                str(row.get("pipeline", {}).get("pipeline_id") if isinstance(row.get("pipeline"), dict) else ""),
+            )
+            payload_row = payload_by_key.get(key)
+            if payload_row is None:
+                continue
+            payload_ser = ((payload_row.get("derived_metrics") or {}).get("ser")
+                           if isinstance(payload_row.get("derived_metrics"), dict) else None)
+            row_ser = ((row.get("derived_metrics") or {}).get("ser")
+                       if isinstance(row.get("derived_metrics"), dict) else None)
+            if is_transcript_asr_result(payload_row):
+                if payload_ser is None:
+                    continue
+                if row_ser is None:
+                    errors.append(f"report.jsonl line {line_number} is missing derived_metrics.ser")
+                elif row_ser != payload_ser:
+                    errors.append(f"report.jsonl line {line_number} SER differs from evaluation payload")
+            elif row_ser is not None and row_ser != payload_ser:
+                errors.append(f"report.jsonl line {line_number} SER differs from evaluation payload")
+    summary = run_report.get("summary") if isinstance(run_report.get("summary"), dict) else {}
+    for comparison in summary.get("comparisons") or []:
+        if not isinstance(comparison, dict):
+            continue
+        dataset = str(comparison.get("dataset") or "")
+        metric = str(comparison.get("metric") or "")
+        for item in comparison.get("pipelines") or []:
+            if not isinstance(item, dict):
+                continue
+            key = (dataset, metric, str(item.get("pipeline_id") or ""))
+            payload_row = payload_by_key.get(key)
+            if payload_row is None:
+                continue
+            payload_ser = ((payload_row.get("derived_metrics") or {}).get("ser")
+                           if isinstance(payload_row.get("derived_metrics"), dict) else None)
+            summary_ser = ((item.get("derived_metrics") or {}).get("ser")
+                           if isinstance(item.get("derived_metrics"), dict) else None)
+            if is_transcript_asr_result(payload_row) and payload_ser is not None:
+                if summary_ser is None:
+                    errors.append(
+                        f"run summary is missing derived_metrics.ser for {dataset}/{metric}/{key[2]}"
+                    )
+                elif summary_ser != payload_ser:
+                    errors.append(
+                        f"run summary SER differs from evaluation payload for {dataset}/{metric}/{key[2]}"
+                    )
+            elif summary_ser is not None and summary_ser != payload_ser:
+                errors.append(
+                    f"run summary SER differs from evaluation payload for {dataset}/{metric}/{key[2]}"
+                )
+    return errors
+
+
 def validate(path: Path) -> list[str]:
     errors: list[str] = []
     try:
@@ -349,6 +481,7 @@ def validate(path: Path) -> list[str]:
         errors.append("main_agent_run_report.evaluation_only must be true")
 
     evaluation = _read_json(artifact_paths["evaluation_payload"])
+    errors.extend(_validate_asr_ser(evaluation, payload, artifact_paths, run_dir))
     evaluation_rows = [row for row in evaluation.get("results") or [] if isinstance(row, dict)]
     requested_pipelines = sorted(str(item) for item in payload.get("pipeline_ids") or [])
     actual_pipelines = sorted({str(row.get("pipeline_id") or "") for row in evaluation_rows})
@@ -525,6 +658,11 @@ def validate(path: Path) -> list[str]:
     if batch_dir.is_dir() and run_dir.is_dir():
         scratch_files = _regular_files(run_dir)
         scratch_files.discard("eval_run_report.json")
+        scratch_files = {
+            name
+            for name in scratch_files
+            if ".asr_transactions" not in Path(name).parts
+        }
         persisted_files = _regular_files(batch_dir, exclude_manifest=True)
         if not scratch_files.issubset(persisted_files):
             missing_persisted = sorted(scratch_files - persisted_files)

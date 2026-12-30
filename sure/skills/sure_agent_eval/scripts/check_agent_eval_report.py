@@ -18,6 +18,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+SURE_INFER_SCRIPTS = Path(__file__).resolve().parents[2] / "sure_infer" / "scripts"
+sys.path.insert(0, str(SURE_INFER_SCRIPTS))
+from asr_ser_validation import (  # noqa: E402
+    is_transcript_asr_result,
+    validate_sample_report_file,
+    validate_ser_object,
+)
+
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     if not path.exists():
@@ -80,10 +88,15 @@ def gate_errors(run_dir: Path, report_path: Path) -> list[str]:
     evaluation = _read_json(batch_dir / "evaluation_payload.json")
     if evaluation is None:
         errors.append(f"evaluation_payload.json not found or invalid: {batch_dir / 'evaluation_payload.json'}")
-    payload_scores = {
-        (str(row.get("dataset") or ""), str(row.get("metric") or ""), str(row.get("pipeline_id") or "")): row["result"].get("score")
+    payload_by_key = {
+        (str(row.get("dataset") or ""), str(row.get("metric") or ""), str(row.get("pipeline_id") or "")): row
         for row in (evaluation or {}).get("results") or []
-        if isinstance(row, dict) and isinstance(row.get("result"), dict)
+        if isinstance(row, dict)
+    }
+    payload_scores = {
+        key: (row.get("result") or {}).get("score")
+        for key, row in payload_by_key.items()
+        if isinstance(row.get("result"), dict)
     }
 
     rows = report.get("datasets")
@@ -120,11 +133,77 @@ def gate_errors(run_dir: Path, report_path: Path) -> list[str]:
             key = (dataset, name, str(metric.get("pipeline_id") or ""))
             if key not in payload_scores:
                 errors.append(f"{dataset}: metric {name!r} via {key[2]!r} is not scored by the evaluation payload")
-            elif payload_scores[key] != metric["score"]:
+                continue
+            if payload_scores[key] != metric["score"]:
                 errors.append(
                     f"{dataset}: metric {name!r} score {metric['score']!r} differs from the evaluation payload "
                     f"{payload_scores[key]!r}"
                 )
+            errors.extend(
+                _validate_metric_artifacts(
+                    dataset=dataset, key=key, metric=metric, payload_row=payload_by_key[key], batch_dir=batch_dir
+                )
+            )
+    return errors
+
+
+def _validate_metric_artifacts(
+    *,
+    dataset: str,
+    key: tuple[str, str, str],
+    metric: dict[str, Any],
+    payload_row: dict[str, Any],
+    batch_dir: Path,
+) -> list[str]:
+    errors: list[str] = []
+    label = f"{dataset}/{key[1]}/{key[2]}"
+    payload_derived = payload_row.get("derived_metrics") if isinstance(payload_row.get("derived_metrics"), dict) else {}
+    payload_ser = payload_derived.get("ser")
+    metric_derived = metric.get("derived_metrics") if isinstance(metric.get("derived_metrics"), dict) else {}
+    metric_ser = metric_derived.get("ser")
+    artifacts = payload_row.get("artifacts") if isinstance(payload_row.get("artifacts"), dict) else {}
+    if payload_ser is not None:
+        errors.extend(validate_ser_object(payload_ser, label=f"{label} payload SER"))
+        if metric_ser is None:
+            errors.append(f"{label}: report is missing derived_metrics.ser")
+        elif metric_ser != payload_ser:
+            errors.append(f"{label}: report SER differs from the evaluation payload")
+        if is_transcript_asr_result(payload_row):
+            for artifact_key in ("report", "pipeline_description", "sample_report"):
+                value = artifacts.get(artifact_key)
+                if not value:
+                    errors.append(f"{label}: evaluation payload is missing artifacts.{artifact_key}")
+                    continue
+                candidate = Path(str(value))
+                resolved = candidate if candidate.is_absolute() else batch_dir / candidate
+                try:
+                    resolved.resolve().relative_to(batch_dir.resolve())
+                except ValueError:
+                    errors.append(f"{label}: {artifact_key} escapes the batch directory: {value}")
+                    continue
+                if not resolved.is_file():
+                    errors.append(f"{label}: {artifact_key} is not persisted in the batch: {value}")
+            sample_value = artifacts.get("sample_report")
+            if sample_value:
+                candidate = Path(str(sample_value))
+                sample_path = candidate if candidate.is_absolute() else batch_dir / candidate
+                errors.extend(
+                    validate_sample_report_file(
+                        sample_path,
+                        payload_ser,
+                        label=f"{label} sample_report",
+                        expected_count=(payload_row.get("sample_scores") or {}).get("count")
+                        if isinstance(payload_row.get("sample_scores"), dict)
+                        else None,
+                        root=batch_dir,
+                    )
+                )
+    elif metric_ser is not None:
+        errors.append(f"{label}: report carries SER but the evaluation payload does not")
+    elif is_transcript_asr_result(payload_row):
+        errors.append(f"{label}: transcript ASR result has no SER in the evaluation payload")
+    if metric_ser is not None and payload_ser is None:
+        errors.extend(validate_ser_object(metric_ser, label=f"{label} report SER"))
     return errors
 
 

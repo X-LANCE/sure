@@ -56,7 +56,36 @@
 							"properties": {
 								"metric": { "type": "string" },
 								"pipeline_id": { "type": "string" },
-								"score": { "type": ["number", "null"] }
+								"score": { "type": ["number", "null"] },
+								"derived_metrics": {
+									"type": "object",
+									"required": ["ser"],
+									"properties": {
+										"ser": {
+											"type": "object",
+											"required": [
+												"score",
+												"sentence_errors",
+												"num_sentences",
+												"unit",
+												"higher_is_better",
+												"source",
+												"definition"
+											],
+											"properties": {
+												"score": { "type": ["number", "null"] },
+												"sentence_errors": { "type": "integer", "minimum": 0 },
+												"num_sentences": { "type": "integer", "minimum": 0 },
+												"unit": { "type": "string" },
+												"higher_is_better": { "type": "boolean" },
+												"source": { "type": "string" },
+												"definition": { "type": "string" }
+											},
+											"additionalProperties": false
+										}
+									},
+									"additionalProperties": false
+								}
 							},
 							"additionalProperties": false
 						}

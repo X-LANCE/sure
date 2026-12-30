@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from asr_ser_validation import validate_publish_snapshot
+
 import argparse
 import hashlib
 import json
@@ -255,10 +257,45 @@ def _rewrite_json_paths(text: str, replacement: tuple[str, str], *, jsonl: bool)
         return None
 
 
+TRANSIENT_ENGINE_DIR = ".asr_transactions"
+
+
+def _is_transient_path(value: str) -> bool:
+    return f"{TRANSIENT_ENGINE_DIR}/" in value.replace(os.sep, "/")
+
+
+def _sanitize_transient_refs(value: Any) -> Any:
+    if isinstance(value, str):
+        return None if _is_transient_path(value) else value
+    if isinstance(value, list):
+        return [_sanitize_transient_refs(item) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "asr_publish" and isinstance(item, dict):
+                kept = {}
+                for sub_key, sub_item in item.items():
+                    if sub_key == "files":
+                        kept[sub_key] = _sanitize_transient_refs(sub_item)
+                    elif isinstance(sub_item, str) and _is_transient_path(sub_item):
+                        continue
+                    else:
+                        kept[sub_key] = _sanitize_transient_refs(sub_item)
+                out[key] = kept
+                continue
+            sanitized = _sanitize_transient_refs(item)
+            if isinstance(item, str) and _is_transient_path(item):
+                continue
+            out[key] = sanitized
+        return out
+    return value
+
+
 def _copy_tree(source: Path, destination: Path, *, path_replacements: tuple[str, str] | None = None) -> None:
     source = source.resolve()
     destination.mkdir(parents=True, exist_ok=False)
     for current, directory_names, file_names in os.walk(source, followlinks=False):
+        directory_names[:] = [name for name in directory_names if name != TRANSIENT_ENGINE_DIR]
         current_path = Path(current)
         relative = current_path.relative_to(source)
         target_dir = destination / relative
@@ -284,6 +321,22 @@ def _copy_tree(source: Path, destination: Path, *, path_replacements: tuple[str,
                     )
                     if rewritten is None:
                         rewritten = text.replace(*path_replacements)
+                    if suffix in {".json", ".jsonl"}:
+                        try:
+                            if suffix == ".jsonl":
+                                lines = [line for line in rewritten.split("\n") if line.strip()]
+                                rewritten = "".join(
+                                    json_line(_sanitize_transient_refs(json.loads(line))) + "\n"
+                                    for line in lines
+                                )
+                            else:
+                                rewritten = json.dumps(
+                                    _sanitize_transient_refs(json.loads(rewritten)),
+                                    indent=2,
+                                    ensure_ascii=False,
+                                ) + "\n"
+                        except json.JSONDecodeError:
+                            pass
                     target_file.write_text(rewritten, encoding="utf-8")
                     shutil.copystat(source_file, target_file)
             else:
@@ -555,6 +608,27 @@ def _reval_report_rows(
     return rows
 
 
+def _verify_current_asr_snapshots(run_dir: Path) -> None:
+    payload_path = run_dir / "evaluation_payload.json"
+    if not payload_path.is_file():
+        return
+    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    for row in payload.get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        sample_scores = row.get("sample_scores") if isinstance(row.get("sample_scores"), dict) else {}
+        snapshot = sample_scores.get("snapshot_dir")
+        if not snapshot:
+            continue
+        publish = {
+            "transaction_id": sample_scores.get("transaction_id"),
+            "snapshot_dir": snapshot,
+        }
+        errors = validate_publish_snapshot(publish)
+        if errors:
+            raise ValueError("; ".join(errors))
+
+
 def append_staging_bundle(
     *,
     source_result_dir: Path,
@@ -619,6 +693,8 @@ def append_staging_bundle(
         persisted_artifacts: dict[str, str] = {}
         for key, raw_path in scratch_artifacts.items():
             artifact = Path(raw_path).resolve()
+            if TRANSIENT_ENGINE_DIR in artifact.parts:
+                continue
             if not artifact.exists():
                 raise FileNotFoundError(f"required scratch artifact is missing: {key}={artifact}")
             try:
@@ -1342,6 +1418,7 @@ def run_eval(
             local_results_root,
             str(source_payload["source_result_relative_path"]),
         )
+    _verify_current_asr_snapshots(run_dir)
     scratch_artifacts = manifest["artifacts"] | {
         "model_eval_manifest": str(run_dir / "model_eval_manifest.json"),
         "main_agent_run_report": str(run_dir / "main_agent_run_report.json"),

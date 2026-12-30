@@ -20,7 +20,7 @@ Submodule 路径固定:
 sure/external/sure-evaluation
 ```
 
-它在 `.gitmodules` 里登记的是**绝对地址** `https://github.com/PigeonDan1/sure-evaluation.git`(branch `main`):相对地址会跟着父仓库的 remote 走,fork 之后 `git clone --recurse-submodules` 会去 fork 名下找这个 submodule 而失败。父仓库只记录经过验证的引擎 commit(gitlink)。
+它在 `.gitmodules` 里登记的是**绝对地址** `https://github.com/X-LANCE/sure-evaluation.git`(branch `main`):相对地址会跟着父仓库的 remote 走,fork 之后 `git clone --recurse-submodules` 会去 fork 名下找这个 submodule 而失败。父仓库只记录经过验证的引擎 commit(gitlink)。
 
 已有 clone 补拉 submodule:
 
@@ -185,3 +185,16 @@ WekWS 式 DET/FAR，需要模型 wrapper 暴露不依赖内部阈值的候选分
 evaluation_only=true
 old_evaluation_reused=false
 ```
+
+
+## SER 与样本结果
+
+ASR 转写结果的伴随指标 SER（Sentence Error Rate）来自引擎，不在 Harness 重新打分：
+
+- `report.jsonl` 行的 `derived_metrics.ser`（`score`、`sentence_errors`、`num_sentences`、`unit`、`higher_is_better`、`source`、`definition`）；
+- `evaluation_payload.json` 结果的 `derived_metrics.ser`；
+- `sample_reports/<dataset>/<metric>.jsonl` 逐句样本（`sentence_error`、`details` 的 `all/cor/sub/del/ins`），可由样本复算 SER；
+- Markdown 快照的 `## ASR Derived Metrics` 表；
+- Agent eval 报告 `datasets[].metrics[].derived_metrics.ser`。
+
+SER 是伴随派生指标，不是独立 `--metric`。历史结果没有 SER 时显示 N/A，不得推断或补 0；`num_sentences=0` 时 `score` 为 `null`。`.asr_transactions` 是引擎单次运行的临时事务快照，不属于稳定批次产物；重复评测评测同一结果时按结果身份幂等，不覆盖已有批次。

@@ -30,6 +30,7 @@ sys.path.insert(0, str(SURE_INFER_SCRIPTS))
 sys.path.insert(0, str(HARNESS_ROOT))
 
 import run_eval  # noqa: E402
+from asr_ser_validation import is_transcript_asr_result  # noqa: E402
 
 EVAL_REPORT_SCHEMA = "sure.agent_eval.eval_run_report.v1"
 
@@ -88,6 +89,59 @@ def _failed_report(
     }
     _write_json(Path(args.run_dir) / "artifacts" / "eval_run_report.json", report)
     return report
+
+
+def _persist_payload_artifacts(
+    *, scratch: Path, batch_dir: Path, payload: dict[str, Any]
+) -> None:
+    """Copy stable scoring artifacts into the batch and localize references."""
+
+    def localize(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: localize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [localize(item) for item in value]
+        if isinstance(value, str):
+            candidate = Path(value)
+            if candidate.is_absolute():
+                try:
+                    relative = candidate.resolve().relative_to(scratch.resolve())
+                except ValueError:
+                    return value
+                return relative.as_posix()
+            return value.replace(os.sep, "/")
+        return value
+
+    for row in payload.get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        artifacts = row.get("artifacts")
+        if not isinstance(artifacts, dict):
+            continue
+        for key, value in list(artifacts.items()):
+            if not isinstance(value, str) or not value:
+                continue
+            source = Path(value)
+            if not source.is_absolute():
+                source = scratch / source
+            if not source.exists():
+                if key in {"report", "pipeline_description", "sample_report"}:
+                    raise FileNotFoundError(f"referenced evaluation artifact is missing: {key}={source}")
+                continue
+            try:
+                relative = source.resolve().relative_to(scratch.resolve())
+            except ValueError:
+                continue
+            destination = batch_dir / relative
+            if source.is_dir():
+                if destination.exists():
+                    shutil.rmtree(destination)
+                shutil.copytree(source, destination)
+            else:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            artifacts[key] = relative.as_posix()
+    payload["results"] = localize(payload.get("results") or [])
 
 
 def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
@@ -222,13 +276,19 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
             dataset = str(row.get("dataset") or "")
             result = row.get("result") if isinstance(row.get("result"), dict) else {}
             score = result.get("score")
-            grouped.setdefault(dataset, []).append(
-                {
-                    "metric": str(row.get("metric") or ""),
-                    "pipeline_id": str(row.get("pipeline_id") or ""),
-                    "score": score if isinstance(score, (int, float)) else None,
-                }
-            )
+            metric_row: dict[str, Any] = {
+                "metric": str(row.get("metric") or ""),
+                "pipeline_id": str(row.get("pipeline_id") or ""),
+                "score": score if isinstance(score, (int, float)) else None,
+            }
+            derived = row.get("derived_metrics")
+            if (
+                isinstance(derived, dict)
+                and isinstance(derived.get("ser"), dict)
+                and is_transcript_asr_result(row)
+            ):
+                metric_row["derived_metrics"] = derived
+            grouped.setdefault(dataset, []).append(metric_row)
         by_dataset = {str(item["dataset"]): item for item in spec["datasets"]}
         report_datasets = []
         for dataset in datasets:
@@ -243,8 +303,14 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
         # Persist the scoring evidence next to the engine's per-dataset outputs.
-        for artifact_name in ("validation_payload.json", "evaluation_payload.json"):
-            shutil.copy2(scratch / artifact_name, batch_dir / artifact_name)
+        _persist_payload_artifacts(scratch=scratch, batch_dir=batch_dir, payload=payload)
+        for artifact_name in ("report.jsonl", "report_snapshot.md"):
+            source_artifact = scratch / artifact_name
+            if source_artifact.is_file():
+                shutil.copy2(source_artifact, batch_dir / artifact_name)
+        shutil.copy2(scratch / "validation_payload.json", batch_dir / "validation_payload.json")
+        localized_payload = run_eval._sanitize_transient_refs(payload)
+        _write_json(batch_dir / "evaluation_payload.json", localized_payload)
 
         report = {
             "schema": EVAL_REPORT_SCHEMA,
