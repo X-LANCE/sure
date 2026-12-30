@@ -232,6 +232,46 @@ def _build_per_dataset_results(rows: list[dict[str, Any]]) -> str:
     return _join_table(table)
 
 
+def _derived_metrics(row: dict[str, Any]) -> dict[str, Any]:
+    value = row.get("derived_metrics")
+    if not isinstance(value, dict) and _is_standard_report_row(row):
+        value = row.get("derived_metrics")
+    return value if isinstance(value, dict) else {}
+
+
+def _asr_ser_display(score: Any) -> str:
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return "N/A"
+    return f"{float(score) * 100:.2f}%"
+
+
+def _build_asr_derived_metrics(rows: list[dict[str, Any]]) -> str:
+    table = []
+    for row in rows:
+        ds = _dataset(row)
+        if str(ds.get("task") or "").upper() != "ASR":
+            continue
+        metric = _metric(row)
+        metric_name = str(metric.get("name") or "").lower()
+        if metric_name == "rtf":
+            continue
+        derived = _derived_metrics(row).get("ser")
+        pipeline = row.get("pipeline") if isinstance(row.get("pipeline"), dict) else {}
+        if not isinstance(derived, dict):
+            table.append(
+                f"| {_bt(ds.get('name'))} | {_bt(metric.get('name'))} | "
+                f"{_bt(pipeline.get('pipeline_id'))} | N/A | N/A | N/A | N/A | unavailable |"
+            )
+            continue
+        table.append(
+            f"| {_bt(ds.get('name'))} | {_bt(metric.get('name'))} | "
+            f"{_bt(pipeline.get('pipeline_id'))} | {_escape(_asr_ser_display(derived.get('score')))} | "
+            f"{_escape(derived.get('sentence_errors'))} | {_escape(derived.get('num_sentences'))} | "
+            f"{_escape(ds.get('num_samples'))} | {_escape(derived.get('source'))} |"
+        )
+    return "\n".join(table) if table else "| N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |"
+
+
 def _build_metric_details(rows: list[dict[str, Any]]) -> str:
     table = []
     for row in rows:
@@ -531,6 +571,12 @@ def build_snapshot(run_dir: Path) -> str:
         "| Dataset | Metric | Display Score | Raw Score | Unit | Higher Is Better | Prediction Validation |",
         "|---|---:|---:|---:|---|---:|---|",
         _build_per_dataset_results(rows),
+        "",
+        "## ASR Derived Metrics",
+        "",
+        "| Dataset | Metric | Pipeline | SER ↓ | Sentence Errors | Sentences | Scored/Selected | Source |",
+        "|---|---:|---|---:|---:|---:|---:|---|",
+        _build_asr_derived_metrics(rows),
         "",
         "## Metric Details",
         "",

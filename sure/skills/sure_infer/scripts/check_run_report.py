@@ -262,6 +262,23 @@ def _validate_report_rows(root: Path, expected_count: int) -> list[str]:
         metric = row.get("metric") if isinstance(row.get("metric"), dict) else {}
         if metric and "higher_is_better" not in metric:
             errors.append(f"report.jsonl line {index} metric.higher_is_better is required")
+        derived = row.get("derived_metrics")
+        if isinstance(derived, dict) and isinstance(derived.get("ser"), dict):
+            ser = derived["ser"]
+            e = ser.get("sentence_errors")
+            n = ser.get("num_sentences")
+            if isinstance(e, bool) or isinstance(n, bool) or not isinstance(e, int) or not isinstance(n, int):
+                errors.append(f"report.jsonl line {index} SER counts must be integers")
+            elif n < 0 or e < 0 or e > n:
+                errors.append(f"report.jsonl line {index} SER counts out of range")
+            else:
+                expected = e / n if n > 0 else None
+                actual = ser.get("score")
+                if expected is None:
+                    if actual is not None:
+                        errors.append(f"report.jsonl line {index} SER score must be null for zero sentences")
+                elif not isinstance(actual, (int, float)) or isinstance(actual, bool) or abs(float(actual) - expected) > 1e-12:
+                    errors.append(f"report.jsonl line {index} SER score does not match sentence_errors/num_sentences")
     return errors
 
 

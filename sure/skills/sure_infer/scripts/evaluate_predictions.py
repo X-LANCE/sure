@@ -813,7 +813,9 @@ summary = run_pipeline_spec(
 report_path_value = summary.get("report_path")
 report_path = Path(report_path_value) if report_path_value else None
 report = json.loads(report_path.read_text(encoding="utf-8")) if report_path and report_path.is_file() else None
-print(json.dumps({"pipeline": pipeline, "summary": summary, "report": report}, ensure_ascii=False))
+manifest_path = Path(request["output_dir"]) / "asr_outputs.json"
+manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+print(json.dumps({"pipeline": pipeline, "summary": summary, "report": report, "manifest": manifest}, ensure_ascii=False))
 """
 
     try:
@@ -977,6 +979,7 @@ def evaluate_prediction_file_external(
     summary = external_payload["summary"]
     pipeline = external_payload["pipeline"]
     report = external_payload.get("report") or {}
+    manifest = external_payload.get("manifest") or {}
     metric = str(summary.get("metric") or pipeline.get("metric") or requested_metric or "")
     score = summary.get("score", report.get("score", 0.0))
     judge = None
@@ -1038,6 +1041,12 @@ def evaluate_prediction_file_external(
             "requested_pipeline_id": pipeline_id_override,
             **({"judge": judge} if uses_judge else {}),
             **({"rps_unavailable_reason": rps_unavailable_reason} if rps_unavailable_reason else {}),
+        },
+        "derived_metrics": (report.get("details") or {}).get("derived_metrics") or {},
+        "sample_scores": {
+            "status": str(summary.get("sample_scores_status") or manifest.get("sample_scores_status") or ""),
+            "count": summary.get("sample_scores_count", manifest.get("sample_scores_count")),
+            "path": summary.get("sample_scores_path") or "",
         },
         "details": {
             "summary": summary,
@@ -1790,6 +1799,8 @@ def _dataset_metric_row(result: dict[str, Any]) -> dict[str, Any]:
             "prediction_path": result.get("prediction_path"),
         },
         "artifacts": {},
+        **({"derived_metrics": result.get("derived_metrics")} if isinstance(result.get("derived_metrics"), dict) and result.get("derived_metrics") else {}),
+        **({"sample_scores": {k: v for k, v in result.get("sample_scores", {}).items() if k != "path"}} if isinstance(result.get("sample_scores"), dict) and result.get("sample_scores") else {}),
     }
 
 
@@ -2004,6 +2015,10 @@ def _standard_report_row_v1(
                 "pipeline_description": artifacts.get("pipeline_description"),
             },
             "status": row.get("status") or ("no_events" if score_is_measured is False else ("success" if score is not None else "failed")),
+            **({"derived_metrics": row.get("derived_metrics")} if isinstance(row.get("derived_metrics"), dict) and row.get("derived_metrics") else {}),
+            **({"sample_report_meta": row.get("sample_report_meta")} if isinstance(row.get("sample_report_meta"), dict) else {}),
+            **({"asr_statistics_schema": row.get("asr_statistics_schema")} if row.get("asr_statistics_schema") else {}),
+            **({"asr_coverage": row.get("asr_coverage")} if isinstance(row.get("asr_coverage"), dict) else {}),
         }
     )
 
@@ -2307,6 +2322,86 @@ def _write_sample_report(
             handle.write(json.dumps(_to_strict_jsonable(row), ensure_ascii=False) + "\n")
 
 
+def _write_engine_sample_report(
+    *,
+    source_path: Path,
+    output_path: Path,
+    result: dict[str, Any],
+    samples: list[dict[str, Any]],
+    predictions: dict[str, str],
+) -> dict[str, Any]:
+    """Map engine sample_scores.jsonl into the controlled Harness v2 schema."""
+
+    rows: list[dict[str, Any]] = []
+    with source_path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                raise ValueError(f"engine sample report has blank line at {line_number}")
+            raw = json.loads(line)
+            if not isinstance(raw, dict):
+                raise ValueError(f"engine sample report line {line_number} is not an object")
+            details = raw.get("details")
+            if not isinstance(details, dict):
+                raise ValueError(f"engine sample report line {line_number} missing details")
+            counts = {}
+            for name in ("all", "cor", "sub", "del", "ins"):
+                value = details.get(name)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(f"engine sample report line {line_number} has invalid {name}")
+                counts[name] = value
+            if counts["all"] != counts["cor"] + counts["sub"] + counts["del"]:
+                raise ValueError(f"engine sample report line {line_number} violates all=cor+sub+del")
+            errors = counts["sub"] + counts["del"] + counts["ins"]
+            sentence_error = raw.get("sentence_error")
+            if not isinstance(sentence_error, bool) or sentence_error != (errors > 0):
+                raise ValueError(f"engine sample report line {line_number} has inconsistent sentence_error")
+            key = str(raw.get("key", ""))
+            row = {
+                "schema": "sure.eval.sample_report.v2",
+                "ref_index": raw.get("ref_index"),
+                "key": key,
+                "dataset": result.get("dataset"),
+                "task": result.get("task"),
+                "metric": result.get("metric"),
+                "pipeline_id": raw.get("pipeline_id") or result.get("pipeline_id"),
+                "reference": raw.get("reference", ""),
+                "prediction": raw.get("hypothesis", ""),
+                "hypothesis": raw.get("hypothesis", ""),
+                "normalized_reference": raw.get("normalized_reference", ""),
+                "normalized_hypothesis": raw.get("normalized_hypothesis", ""),
+                "hyp_missing": bool(raw.get("hyp_missing")),
+                "score": raw.get("score"),
+                "sentence_error": sentence_error,
+                "counts": counts,
+                "details": counts,
+                "score_normalization": "pipeline",
+                "sample_score_source": "sure-evaluation",
+            }
+            rows.append(row)
+    expected = result.get("sample_scores", {}).get("count")
+    if expected is not None and int(expected) != len(rows):
+        raise ValueError(
+            f"engine sample report count mismatch: expected {expected}, got {len(rows)}"
+        )
+    derived = (result.get("derived_metrics") or {}).get("ser") if isinstance(result.get("derived_metrics"), dict) else None
+    if isinstance(derived, dict):
+        if int(derived.get("num_sentences", -1)) != len(rows):
+            raise ValueError("engine sample report row count does not match SER num_sentences")
+        errors = sum(1 for row in rows if row["sentence_error"])
+        if int(derived.get("sentence_errors", -1)) != errors:
+            raise ValueError("engine sample report sentence_error count does not match SER")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(_to_strict_jsonable(row), ensure_ascii=False, allow_nan=False) + "\n")
+    return {
+        "schema": "sure.eval.sample_report.v2",
+        "status": "written",
+        "source": "sure-evaluation",
+        "count": len(rows),
+    }
+
+
 def _write_report_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
@@ -2384,6 +2479,7 @@ def _legacy_result_from_payload_row(row: dict[str, Any], payload_path: Path) -> 
         "evaluator_version": row.get("evaluator_version") or "sure-evaluation",
         "pipeline_id": row.get("pipeline_id") or pipeline.get("pipeline_id"),
         "evaluation_context": row.get("evaluation_context") or {},
+        **({"derived_metrics": row.get("derived_metrics")} if isinstance(row.get("derived_metrics"), dict) and row.get("derived_metrics") else {}),
         "metric_artifact_dir": str(_localize_path(metric_artifact_dir, base_dir)) if metric_artifact_dir else "",
         "metric_report_path": str(_localize_path(report_path, base_dir)) if report_path else "",
         "pipeline_description_path": str(_localize_path(description_path, base_dir)) if description_path else "",
@@ -2531,10 +2627,27 @@ def _write_run_artifacts(
         _copy_or_write_json(_external_artifact_path(result, "pipeline_description_path"), pipeline_path, pipeline)
 
         sample_report_path = run_dir / "sample_reports" / dataset / f"{slug}.jsonl"
-        source_sample_report = result.get("sample_report_path")
-        if source_sample_report and Path(str(source_sample_report)).is_file():
+        sample_scores_info = result.get("sample_scores") if isinstance(result.get("sample_scores"), dict) else {}
+        sample_scores_path = str(sample_scores_info.get("path") or "")
+        sample_report_meta: dict[str, Any] | None = None
+        if (
+            str(result.get("task") or "").upper() == "ASR"
+            and str(sample_scores_info.get("status") or "") == "written"
+            and sample_scores_path
+            and Path(sample_scores_path).is_file()
+        ):
+            sample_report_meta = _write_engine_sample_report(
+                source_path=Path(sample_scores_path),
+                output_path=sample_report_path,
+                result=result,
+                samples=[],
+                predictions={},
+            )
+            sample_report_meta["engine_sample_sha256"] = _sha256_file(Path(sample_scores_path))
+            sample_report_meta["sample_report_sha256"] = _sha256_file(sample_report_path)
+        elif result.get("sample_report_path") and Path(str(result.get("sample_report_path"))).is_file():
             sample_report_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(Path(str(source_sample_report)), sample_report_path)
+            shutil.copy2(Path(str(result.get("sample_report_path"))), sample_report_path)
         else:
             predictions = load_prediction_map(_localize_path(result["prediction_path"]))
             samples = _samples_with_predictions(
@@ -2572,6 +2685,11 @@ def _write_run_artifacts(
         row["run_id"] = _artifact_run_id(run_dir)
         row["tool_uid"] = tool_name
         row["protocol_id"] = protocol_id
+        if isinstance(result.get("derived_metrics"), dict) and result.get("derived_metrics"):
+            row["derived_metrics"] = result["derived_metrics"]
+        if sample_report_meta is not None:
+            row["sample_report_meta"] = sample_report_meta
+            row["asr_statistics_schema"] = "sure.asr.statistics.v1"
         report_rows.append(row)
 
     payload_with_artifacts = dict(payload)

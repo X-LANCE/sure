@@ -921,6 +921,7 @@ def _summary(payload: dict[str, Any]) -> dict[str, Any]:
                 "pipeline_id": row.get("pipeline_id"),
                 "nodes": row.get("nodes") or (row.get("pipeline") or {}).get("nodes"),
                 "score": score,
+                **({"derived_metrics": row["derived_metrics"]} if isinstance(row.get("derived_metrics"), dict) and row.get("derived_metrics") else {}),
             }
         )
     comparisons = []
