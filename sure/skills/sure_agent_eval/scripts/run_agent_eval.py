@@ -91,6 +91,32 @@ def _failed_report(
     return report
 
 
+def _verify_agent_batch_layout(batch_dir: Path, scratch: Path) -> None:
+    for path in batch_dir.rglob("*"):
+        if ".asr_transactions" in path.parts:
+            raise ValueError(f"agent batch contains a transient transaction path: {path}")
+        if path.is_symlink():
+            raise ValueError(f"agent batch must not contain symlinks: {path}")
+    scratch_text = str(scratch.resolve())
+    for path in batch_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() in {".json", ".jsonl"}:
+            try:
+                if path.suffix.lower() == ".jsonl":
+                    values = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                else:
+                    values = [json.loads(path.read_text(encoding="utf-8"))]
+            except json.JSONDecodeError:
+                continue
+            if scratch_text in json.dumps(values, ensure_ascii=False):
+                raise ValueError(f"agent batch metadata still references scratch: {path}")
+        elif path.name == "report_snapshot.md":
+            text = path.read_text(encoding="utf-8")
+            if scratch_text in text or "scratch/evaluate" in text:
+                raise ValueError(f"agent batch snapshot still references scratch: {path}")
+
+
 def _persist_payload_artifacts(
     *, scratch: Path, batch_dir: Path, payload: dict[str, Any]
 ) -> None:
@@ -240,7 +266,7 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
             "--output",
             str(scratch / "evaluation_payload.json"),
             "--external-runs-dir",
-            str(batch_dir),
+            str(scratch / "external_runs"),
             "--evaluation-device",
             device,
             "--no-copy-source-report",
@@ -304,13 +330,22 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
             )
         # Persist the scoring evidence next to the engine's per-dataset outputs.
         _persist_payload_artifacts(scratch=scratch, batch_dir=batch_dir, payload=payload)
-        for artifact_name in ("report.jsonl", "report_snapshot.md"):
-            source_artifact = scratch / artifact_name
-            if source_artifact.is_file():
-                shutil.copy2(source_artifact, batch_dir / artifact_name)
+        if (scratch / "report.jsonl").is_file():
+            shutil.copy2(scratch / "report.jsonl", batch_dir / "report.jsonl")
+        if (scratch / "protocol.yaml").is_file():
+            shutil.copy2(scratch / "protocol.yaml", batch_dir / "protocol.yaml")
         shutil.copy2(scratch / "validation_payload.json", batch_dir / "validation_payload.json")
-        localized_payload = run_eval._sanitize_transient_refs(payload)
+        localized_payload = run_eval._strip_transient_metadata(payload)
         _write_json(batch_dir / "evaluation_payload.json", localized_payload)
+        if (
+            (batch_dir / "report.jsonl").is_file()
+            and (batch_dir / "protocol.yaml").is_file()
+        ):
+            snapshot_text = run_eval.build_snapshot(batch_dir)
+            (batch_dir / "report_snapshot.md").write_text(snapshot_text, encoding="utf-8")
+        elif (scratch / "report_snapshot.md").is_file():
+            shutil.copy2(scratch / "report_snapshot.md", batch_dir / "report_snapshot.md")
+        _verify_agent_batch_layout(batch_dir, scratch)
 
         report = {
             "schema": EVAL_REPORT_SCHEMA,

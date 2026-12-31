@@ -90,6 +90,19 @@ class TransientCopyTests(unittest.TestCase):
                 "sample_scores": {"transaction_id": "tx", "snapshot_dir": str(scratch / ".asr_transactions" / "tx")},
             }
             (scratch / "evaluation_payload.json").write_text(json.dumps(payload), encoding="utf-8")
+            (scratch / "sample_reports").mkdir()
+            sample_bytes = (
+                json.dumps(
+                    {
+                        "key": "a",
+                        "reference": "read .asr_transactions/log",
+                        "prediction": "read .asr_transactions/log",
+                        "hypothesis": "read .asr_transactions/log",
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            (scratch / "sample_reports" / "wer.jsonl").write_bytes(sample_bytes)
             destination = root / "batch"
             run_eval._copy_tree(
                 scratch, destination, path_replacements=(str(scratch), "evaluation_runs/batch")
@@ -99,6 +112,9 @@ class TransientCopyTests(unittest.TestCase):
             serialized = json.dumps(copied)
             self.assertNotIn(".asr_transactions", serialized)
             self.assertEqual(copied["asr_publish"]["transaction_id"], "tx")
+            self.assertEqual(
+                (destination / "sample_reports" / "wer.jsonl").read_bytes(), sample_bytes
+            )
 
 
 class CheckRunReportSerTests(unittest.TestCase):

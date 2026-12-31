@@ -109,6 +109,19 @@ def write_scoring_evidence(batch_dir: Path, *, score: float = 42.0) -> None:
             ],
         },
     )
+    (batch_dir / "report.jsonl").write_text(
+        json.dumps(
+            {
+                "schema": "sure.eval.report.dataset_metric.v1",
+                "dataset": {"name": DATASET},
+                "metric": {"name": "bleu"},
+                "pipeline": {"pipeline_id": "s2tt.zh.bleu.sacrebleu_zh_v1"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (batch_dir / "report_snapshot.md").write_text("# Snapshot\n", encoding="utf-8")
 
 
 def make_execution(product_dir: Path, **overrides) -> dict:

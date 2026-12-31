@@ -88,6 +88,15 @@ def gate_errors(run_dir: Path, report_path: Path) -> list[str]:
     evaluation = _read_json(batch_dir / "evaluation_payload.json")
     if evaluation is None:
         errors.append(f"evaluation_payload.json not found or invalid: {batch_dir / 'evaluation_payload.json'}")
+    for required_name in ("report.jsonl", "report_snapshot.md"):
+        required_path = batch_dir / required_name
+        if not required_path.is_file() or required_path.stat().st_size == 0:
+            errors.append(f"persisted batch is missing {required_name}: {required_path}")
+    report_snapshot_text = ""
+    if (batch_dir / "report_snapshot.md").is_file():
+        report_snapshot_text = (batch_dir / "report_snapshot.md").read_text(encoding="utf-8")
+        if "scratch/evaluate" in report_snapshot_text:
+            errors.append("report_snapshot.md still references scratch/evaluate")
     payload_by_key = {
         (str(row.get("dataset") or ""), str(row.get("metric") or ""), str(row.get("pipeline_id") or "")): row
         for row in (evaluation or {}).get("results") or []
@@ -144,6 +153,63 @@ def gate_errors(run_dir: Path, report_path: Path) -> list[str]:
                     dataset=dataset, key=key, metric=metric, payload_row=payload_by_key[key], batch_dir=batch_dir
                 )
             )
+    errors.extend(_validate_agent_report_rows(batch_dir, payload_by_key, len(report_snapshot_text) > 0))
+    return errors
+
+
+def _validate_agent_report_rows(
+    batch_dir: Path,
+    payload_by_key: dict[tuple[str, str, str], dict[str, Any]],
+    has_snapshot: bool,
+) -> list[str]:
+    errors: list[str] = []
+    report_path = batch_dir / "report.jsonl"
+    if not report_path.is_file():
+        return errors
+    rows_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for line_number, line in enumerate(report_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            errors.append(f"report.jsonl has a blank line at {line_number}")
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"report.jsonl line {line_number} is invalid JSON: {exc}")
+            continue
+        if not isinstance(row, dict):
+            errors.append(f"report.jsonl line {line_number} must be an object")
+            continue
+        key = (
+            str((row.get("dataset") or {}).get("name") or "") if isinstance(row.get("dataset"), dict) else "",
+            str((row.get("metric") or {}).get("name") or "") if isinstance(row.get("metric"), dict) else "",
+            str((row.get("pipeline") or {}).get("pipeline_id") or "") if isinstance(row.get("pipeline"), dict) else "",
+        )
+        rows_by_key[key] = row
+    if set(rows_by_key) != set(payload_by_key):
+        errors.append("report.jsonl rows do not cover the evaluation payload results exactly")
+    for key, payload_row in payload_by_key.items():
+        if not is_transcript_asr_result(payload_row):
+            continue
+        row = rows_by_key.get(key)
+        payload_ser = ((payload_row.get("derived_metrics") or {}).get("ser")
+                       if isinstance(payload_row.get("derived_metrics"), dict) else None)
+        if row is None:
+            errors.append(f"report.jsonl is missing row for {key[0]}/{key[1]}/{key[2]}")
+            continue
+        row_ser = ((row.get("derived_metrics") or {}).get("ser")
+                   if isinstance(row.get("derived_metrics"), dict) else None)
+        if payload_ser is not None:
+            if row_ser is None:
+                errors.append(f"report.jsonl row is missing SER for {key[0]}/{key[1]}/{key[2]}")
+            else:
+                errors.extend(validate_ser_object(row_ser, label=f"report.jsonl SER {key[0]}/{key[1]}/{key[2]}"))
+                if row_ser != payload_ser:
+                    errors.append(f"report.jsonl SER differs from evaluation payload for {key[0]}/{key[1]}/{key[2]}")
+        elif row_ser is not None:
+            errors.append(f"report.jsonl row carries SER absent from payload for {key[0]}/{key[1]}/{key[2]}")
+    if has_snapshot and any(is_transcript_asr_result(row) for row in payload_by_key.values()):
+        if "ASR Derived Metrics" not in (batch_dir / "report_snapshot.md").read_text(encoding="utf-8"):
+            errors.append("report_snapshot.md is missing the ASR Derived Metrics table")
     return errors
 
 
@@ -162,6 +228,8 @@ def _validate_metric_artifacts(
     metric_derived = metric.get("derived_metrics") if isinstance(metric.get("derived_metrics"), dict) else {}
     metric_ser = metric_derived.get("ser")
     artifacts = payload_row.get("artifacts") if isinstance(payload_row.get("artifacts"), dict) else {}
+    if metric_ser is not None:
+        errors.extend(validate_ser_object(metric_ser, label=f"{label} report SER"))
     if payload_ser is not None:
         errors.extend(validate_ser_object(payload_ser, label=f"{label} payload SER"))
         if metric_ser is None:
@@ -198,6 +266,37 @@ def _validate_metric_artifacts(
                         root=batch_dir,
                     )
                 )
+                meta = payload_row.get("sample_report_meta") if isinstance(payload_row.get("sample_report_meta"), dict) else {}
+                expected_sha = meta.get("sample_report_sha256")
+                if expected_sha and sample_path.is_file():
+                    import hashlib
+                    if hashlib.sha256(sample_path.read_bytes()).hexdigest() != expected_sha:
+                        errors.append(f"{label}: sample_report digest differs from sample_report_sha256")
+            report_value = artifacts.get("report")
+            if report_value:
+                candidate = Path(str(report_value))
+                report_path = candidate if candidate.is_absolute() else batch_dir / candidate
+                if report_path.is_file():
+                    try:
+                        report_doc = json.loads(report_path.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError as exc:
+                        errors.append(f"{label}: metric report is invalid JSON: {exc}")
+                    else:
+                        report_ser = None
+                        details = report_doc.get("details") if isinstance(report_doc, dict) else None
+                        if isinstance(details, dict) and isinstance(details.get("derived_metrics"), dict):
+                            report_ser = details["derived_metrics"].get("ser")
+                        if report_ser is None and isinstance(report_doc, dict) and isinstance(report_doc.get("derived_metrics"), dict):
+                            report_ser = report_doc["derived_metrics"].get("ser")
+                        if payload_ser is not None:
+                            if report_ser is None:
+                                errors.append(f"{label}: persisted metric report is missing SER")
+                            else:
+                                errors.extend(validate_ser_object(report_ser, label=f"{label} persisted report SER"))
+                                if report_ser != payload_ser:
+                                    errors.append(f"{label}: persisted metric report SER differs from payload")
+                else:
+                    errors.append(f"{label}: metric report is not persisted in the batch: {report_value}")
     elif metric_ser is not None:
         errors.append(f"{label}: report carries SER but the evaluation payload does not")
     elif is_transcript_asr_result(payload_row):

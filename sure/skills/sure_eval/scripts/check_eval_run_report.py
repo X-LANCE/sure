@@ -253,8 +253,41 @@ def _validate_asr_ser(
                             root=run_dir,
                         )
                     )
+                    meta = row.get("sample_report_meta") if isinstance(row.get("sample_report_meta"), dict) else {}
+                    expected_sha = meta.get("sample_report_sha256")
+                    if expected_sha and sample_path.is_file():
+                        if hashlib.sha256(sample_path.read_bytes()).hexdigest() != expected_sha:
+                            errors.append(f"results[{index}].sample_report digest differs from sample_report_sha256")
+                    engine_sha = meta.get("engine_sample_sha256")
+                    snapshot_sample = row.get("sample_scores") if isinstance(row.get("sample_scores"), dict) else {}
+                    snapshot_dir = snapshot_sample.get("snapshot_dir")
+                    if engine_sha and snapshot_dir:
+                        snapshot_file = Path(str(snapshot_dir)) / "sample_scores.jsonl"
+                        if snapshot_file.is_file() and hashlib.sha256(snapshot_file.read_bytes()).hexdigest() != engine_sha:
+                            errors.append(f"results[{index}] engine_sample_sha256 differs from snapshot sample file")
                 else:
                     errors.append(f"results[{index}] is a transcript ASR result without a sample_report artifact")
+                artifacts = row.get("artifacts") if isinstance(row.get("artifacts"), dict) else {}
+                report_value = artifacts.get("report")
+                if report_value:
+                    report_path = Path(str(report_value))
+                    if not report_path.is_absolute():
+                        report_path = run_dir / report_path
+                    if not report_path.is_file():
+                        errors.append(f"results[{index}] metric report is missing: {report_path}")
+                    else:
+                        try:
+                            report_doc = json.loads(report_path.read_text(encoding="utf-8"))
+                        except json.JSONDecodeError as exc:
+                            errors.append(f"results[{index}] metric report is invalid JSON: {exc}")
+                        else:
+                            report_ser = _find_report_ser(report_doc)
+                            if report_ser is None:
+                                errors.append(f"results[{index}] metric report is missing derived_metrics.ser")
+                            else:
+                                errors.extend(validate_ser_object(report_ser, label=f"results[{index}].metric_report.ser"))
+                                if report_ser != ser:
+                                    errors.append(f"results[{index}] metric report SER differs from evaluation payload")
         elif ser is not None:
             errors.extend(validate_ser_object(ser, label=f"results[{index}].derived_metrics.ser"))
     # Cross-check report.jsonl rows and the run summary.
@@ -292,36 +325,82 @@ def _validate_asr_ser(
                     errors.append(f"report.jsonl line {line_number} SER differs from evaluation payload")
             elif row_ser is not None and row_ser != payload_ser:
                 errors.append(f"report.jsonl line {line_number} SER differs from evaluation payload")
-    summary = run_report.get("summary") if isinstance(run_report.get("summary"), dict) else {}
-    for comparison in summary.get("comparisons") or []:
+    errors.extend(_validate_run_summary(run_report, payload_by_key, label="run summary"))
+    main_report_path = artifact_paths.get("main_agent_run_report")
+    if main_report_path is not None and main_report_path.is_file():
+        try:
+            main_report = json.loads(main_report_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            main_report = {}
+        if isinstance(main_report, dict):
+            errors.extend(_validate_run_summary(main_report, payload_by_key, label="main_agent_run_report summary"))
+    return errors
+
+
+def _find_report_ser(report: dict[str, Any]) -> Any:
+    for value in (
+        ((report.get("details") or {}).get("derived_metrics") if isinstance(report.get("details"), dict) else None),
+        report.get("derived_metrics"),
+    ):
+        if isinstance(value, dict) and "ser" in value:
+            return value.get("ser")
+    return None
+
+
+def _validate_run_summary(
+    report: dict[str, Any], payload_by_key: dict[tuple[str, str, str], dict[str, Any]], *, label: str
+) -> list[str]:
+    errors: list[str] = []
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    comparisons = summary.get("comparisons") if isinstance(summary.get("comparisons"), list) else []
+    seen: list[tuple[str, str, str]] = []
+    for comparison in comparisons:
         if not isinstance(comparison, dict):
+            errors.append(f"{label} comparison must be an object")
             continue
         dataset = str(comparison.get("dataset") or "")
         metric = str(comparison.get("metric") or "")
-        for item in comparison.get("pipelines") or []:
+        pipelines = comparison.get("pipelines") if isinstance(comparison.get("pipelines"), list) else []
+        for item in pipelines:
             if not isinstance(item, dict):
+                errors.append(f"{label} pipeline entry must be an object")
                 continue
             key = (dataset, metric, str(item.get("pipeline_id") or ""))
+            seen.append(key)
             payload_row = payload_by_key.get(key)
             if payload_row is None:
+                errors.append(f"{label} carries an unknown result route {key[0]}/{key[1]}/{key[2]}")
                 continue
+            payload_result = payload_row.get("result") if isinstance(payload_row.get("result"), dict) else {}
+            if item.get("score") != payload_result.get("score"):
+                errors.append(f"{label} score differs from evaluation payload for {key[0]}/{key[1]}/{key[2]}")
             payload_ser = ((payload_row.get("derived_metrics") or {}).get("ser")
                            if isinstance(payload_row.get("derived_metrics"), dict) else None)
             summary_ser = ((item.get("derived_metrics") or {}).get("ser")
                            if isinstance(item.get("derived_metrics"), dict) else None)
             if is_transcript_asr_result(payload_row) and payload_ser is not None:
                 if summary_ser is None:
-                    errors.append(
-                        f"run summary is missing derived_metrics.ser for {dataset}/{metric}/{key[2]}"
-                    )
-                elif summary_ser != payload_ser:
-                    errors.append(
-                        f"run summary SER differs from evaluation payload for {dataset}/{metric}/{key[2]}"
-                    )
+                    errors.append(f"{label} is missing derived_metrics.ser for {key[0]}/{key[1]}/{key[2]}")
+                else:
+                    errors.extend(validate_ser_object(summary_ser, label=f"{label} SER {key[0]}/{key[1]}/{key[2]}"))
+                    if summary_ser != payload_ser:
+                        errors.append(f"{label} SER differs from evaluation payload for {key[0]}/{key[1]}/{key[2]}")
             elif summary_ser is not None and summary_ser != payload_ser:
-                errors.append(
-                    f"run summary SER differs from evaluation payload for {dataset}/{metric}/{key[2]}"
-                )
+                errors.append(f"{label} SER differs from evaluation payload for {key[0]}/{key[1]}/{key[2]}")
+    expected = set(payload_by_key)
+    actual = set(seen)
+    if len(seen) != len(actual):
+        errors.append(f"{label} contains duplicate result routes")
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
+    if missing:
+        errors.append(f"{label} is missing result routes: {missing}")
+    if extra and not any("unknown result route" in item for item in errors):
+        errors.append(f"{label} carries extra result routes: {extra}")
+    if not expected and not seen:
+        return errors
+    if not comparisons and expected:
+        errors.append(f"{label} is empty and does not cover {len(expected)} evaluation results")
     return errors
 
 
