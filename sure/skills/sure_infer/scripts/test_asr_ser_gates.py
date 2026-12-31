@@ -190,3 +190,54 @@ class CheckRunReportSerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MainReportSummaryTests(unittest.TestCase):
+    def test_scratch_report_without_summary_falls_back_to_manifest(self) -> None:
+        sys.path.insert(0, str(SCRIPTS.parents[1] / "sure_eval" / "scripts"))
+        import check_eval_run_report as eval_gate
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            payload_row = {
+                "dataset": "d",
+                "task": "ASR",
+                "metric": "wer",
+                "pipeline_id": "p",
+                "result": {"score": 0.5},
+                "derived_metrics": {"ser": SER},
+            }
+            summary = {
+                "comparisons": [
+                    {
+                        "dataset": "d",
+                        "metric": "wer",
+                        "pipelines": [
+                            {"pipeline_id": "p", "score": 0.5, "derived_metrics": {"ser": SER}}
+                        ],
+                    }
+                ]
+            }
+            manifest = run / "model_eval_manifest.json"
+            manifest.write_text(json.dumps({"summary": summary}), encoding="utf-8")
+            main = run / "main_agent_run_report.json"
+            main.write_text(json.dumps({"model_eval_manifest": str(manifest)}), encoding="utf-8")
+            errors = eval_gate._validate_main_agent_report_summary(
+                {"model_eval_manifest": str(manifest)},
+                main_report_path=main,
+                run_dir=run,
+                payload_by_key={("d", "wer", "p"): payload_row},
+                run_report={"summary": summary},
+            )
+            self.assertEqual(errors, [])
+            # Empty summary or missing coverage still fails.
+            manifest.write_text(json.dumps({"summary": {}}), encoding="utf-8")
+            self.assertTrue(
+                eval_gate._validate_main_agent_report_summary(
+                    {"model_eval_manifest": str(manifest)},
+                    main_report_path=main,
+                    run_dir=run,
+                    payload_by_key={("d", "wer", "p"): payload_row},
+                    run_report={"summary": summary},
+                )
+            )

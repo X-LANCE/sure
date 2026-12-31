@@ -91,6 +91,18 @@ def _failed_report(
     return report
 
 
+def _strip_invalid_context_paths(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_strip_invalid_context_paths(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _strip_invalid_context_paths(item)
+            for key, item in value.items()
+            if key != "external_output_dir"
+        }
+    return value
+
+
 def _verify_agent_batch_layout(batch_dir: Path, scratch: Path) -> None:
     for path in batch_dir.rglob("*"):
         if ".asr_transactions" in path.parts:
@@ -334,8 +346,13 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
             shutil.copy2(scratch / "report.jsonl", batch_dir / "report.jsonl")
         if (scratch / "protocol.yaml").is_file():
             shutil.copy2(scratch / "protocol.yaml", batch_dir / "protocol.yaml")
+        if (scratch / "predictions").is_dir():
+            destination_predictions = batch_dir / "predictions"
+            if destination_predictions.exists():
+                shutil.rmtree(destination_predictions)
+            shutil.copytree(scratch / "predictions", destination_predictions)
         shutil.copy2(scratch / "validation_payload.json", batch_dir / "validation_payload.json")
-        localized_payload = run_eval._strip_transient_metadata(payload)
+        localized_payload = _strip_invalid_context_paths(run_eval._strip_transient_metadata(payload))
         _write_json(batch_dir / "evaluation_payload.json", localized_payload)
         if (
             (batch_dir / "report.jsonl").is_file()

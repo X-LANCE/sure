@@ -97,11 +97,15 @@ def gate_errors(run_dir: Path, report_path: Path) -> list[str]:
         report_snapshot_text = (batch_dir / "report_snapshot.md").read_text(encoding="utf-8")
         if "scratch/evaluate" in report_snapshot_text:
             errors.append("report_snapshot.md still references scratch/evaluate")
-    payload_by_key = {
-        (str(row.get("dataset") or ""), str(row.get("metric") or ""), str(row.get("pipeline_id") or "")): row
-        for row in (evaluation or {}).get("results") or []
-        if isinstance(row, dict)
-    }
+    payload_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for row in (evaluation or {}).get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        key = (str(row.get("dataset") or ""), str(row.get("metric") or ""), str(row.get("pipeline_id") or ""))
+        if key in payload_by_key:
+            errors.append(f"evaluation_payload.json has duplicate result key {key[0]}/{key[1]}/{key[2]}")
+            continue
+        payload_by_key[key] = row
     payload_scores = {
         key: (row.get("result") or {}).get("score")
         for key, row in payload_by_key.items()
@@ -154,6 +158,74 @@ def gate_errors(run_dir: Path, report_path: Path) -> list[str]:
                 )
             )
     errors.extend(_validate_agent_report_rows(batch_dir, payload_by_key, len(report_snapshot_text) > 0))
+    if report_snapshot_text:
+        errors.extend(_validate_asr_snapshot_table(report_snapshot_text, payload_by_key))
+    return errors
+
+
+def _validate_asr_snapshot_table(
+    text: str, payload_by_key: dict[tuple[str, str, str], dict[str, Any]]
+) -> list[str]:
+    errors: list[str] = []
+    lines = text.splitlines()
+    try:
+        start = lines.index("## ASR Derived Metrics")
+    except ValueError:
+        if any(is_transcript_asr_result(row) for row in payload_by_key.values()):
+            return ["report_snapshot.md is missing the ASR Derived Metrics section"]
+        return errors
+    table_lines: list[str] = []
+    for line in lines[start + 1 :]:
+        if line.startswith("## "):
+            break
+        if line.strip().startswith("|"):
+            table_lines.append(line.strip())
+    if len(table_lines) < 2:
+        if any(is_transcript_asr_result(row) for row in payload_by_key.values()):
+            return ["report_snapshot.md ASR Derived Metrics table is missing"]
+        return errors
+    rows_seen: dict[tuple[str, str, str], int] = {}
+    for line in table_lines:
+        cells = [cell.strip().strip("`") for cell in line.strip("|").split("|")]
+        if not cells or cells[0] in {"Dataset", "dataset"} or all(set(c) <= set("-: ") for c in cells):
+            continue
+        if len(cells) < 8:
+            errors.append("report_snapshot.md ASR Derived Metrics row has too few columns")
+            continue
+        key = (cells[0], cells[1], cells[2])
+        rows_seen[key] = rows_seen.get(key, 0) + 1
+        payload_row = payload_by_key.get(key)
+        if payload_row is None:
+            errors.append(f"report_snapshot.md ASR table has unknown result {key[0]}/{key[1]}/{key[2]}")
+            continue
+        derived = payload_row.get("derived_metrics") if isinstance(payload_row.get("derived_metrics"), dict) else {}
+        ser = derived.get("ser")
+        if isinstance(ser, dict):
+            expected_display = f"{float(ser.get('score')) * 100:.2f}%"
+            expected = {
+                3: expected_display,
+                4: str(ser.get("sentence_errors")),
+                5: str(ser.get("num_sentences")),
+                7: str(ser.get("source")),
+            }
+            for index, value in expected.items():
+                if cells[index] != value:
+                    errors.append(
+                        f"report_snapshot.md ASR table value for {key[0]}/{key[1]}/{key[2]} "
+                        f"column {index} is {cells[index]!r}, expected {value!r}"
+                    )
+        else:
+            errors.append(f"report_snapshot.md ASR table row for {key[0]}/{key[1]}/{key[2]} lacks SER")
+    expected_keys = {
+        key for key, row in payload_by_key.items() if is_transcript_asr_result(row)
+    }
+    if expected_keys:
+        for key in sorted(expected_keys):
+            count = rows_seen.get(key, 0)
+            if count == 0:
+                errors.append(f"report_snapshot.md ASR table is missing {key[0]}/{key[1]}/{key[2]}")
+            elif count > 1:
+                errors.append(f"report_snapshot.md ASR table has duplicate row for {key[0]}/{key[1]}/{key[2]}")
     return errors
 
 
@@ -184,6 +256,9 @@ def _validate_agent_report_rows(
             str((row.get("metric") or {}).get("name") or "") if isinstance(row.get("metric"), dict) else "",
             str((row.get("pipeline") or {}).get("pipeline_id") or "") if isinstance(row.get("pipeline"), dict) else "",
         )
+        if key in rows_by_key:
+            errors.append(f"report.jsonl has duplicate result key {key[0]}/{key[1]}/{key[2]}")
+            continue
         rows_by_key[key] = row
     if set(rows_by_key) != set(payload_by_key):
         errors.append("report.jsonl rows do not cover the evaluation payload results exactly")

@@ -333,8 +333,67 @@ def _validate_asr_ser(
         except json.JSONDecodeError:
             main_report = {}
         if isinstance(main_report, dict):
-            errors.extend(_validate_run_summary(main_report, payload_by_key, label="main_agent_run_report summary"))
+            errors.extend(
+                _validate_main_agent_report_summary(
+                    main_report,
+                    main_report_path=main_report_path,
+                    run_dir=run_dir,
+                    payload_by_key=payload_by_key,
+                    run_report=run_report,
+                )
+            )
     return errors
+
+
+def _validate_main_agent_report_summary(
+    main_report: dict[str, Any],
+    *,
+    main_report_path: Path,
+    run_dir: Path,
+    payload_by_key: dict[tuple[str, str, str], dict[str, Any]],
+    run_report: dict[str, Any],
+) -> list[str]:
+    if "summary" in main_report:
+        return _validate_run_summary(main_report, payload_by_key, label="main_agent_run_report summary")
+    errors: list[str] = []
+    try:
+        main_report_path.resolve().relative_to(run_dir.resolve())
+        is_scratch_report = True
+    except ValueError:
+        is_scratch_report = False
+    if is_scratch_report:
+        manifest_value = main_report.get("model_eval_manifest")
+        if not manifest_value:
+            return ["scratch main_agent_run_report has no summary and no model_eval_manifest reference"]
+        manifest_path = Path(str(manifest_value))
+        if not manifest_path.is_absolute():
+            manifest_path = run_dir / manifest_path
+        try:
+            manifest_path = manifest_path.resolve()
+            manifest_path.relative_to(run_dir.resolve())
+        except ValueError:
+            return [f"main_agent_run_report model_eval_manifest escapes run_dir: {manifest_value}"]
+        if not manifest_path.is_file():
+            return [f"main_agent_run_report model_eval_manifest is missing: {manifest_path}"]
+        try:
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return [f"main_agent_run_report model_eval_manifest is invalid JSON: {exc}"]
+        if not isinstance(manifest_doc, dict) or "summary" not in manifest_doc:
+            return ["main_agent_run_report model_eval_manifest has no summary"]
+        errors.extend(
+            _validate_run_summary(
+                manifest_doc, payload_by_key, label="main_agent_run_report model_eval_manifest summary"
+            )
+        )
+        run_summary = run_report.get("summary") if isinstance(run_report.get("summary"), dict) else None
+        manifest_summary = manifest_doc.get("summary")
+        if run_summary is None:
+            errors.append("eval_run_report is missing summary")
+        elif not isinstance(manifest_summary, dict) or manifest_summary != run_summary:
+            errors.append("main_agent_run_report model_eval_manifest summary differs from eval_run_report summary")
+        return errors
+    return ["main_agent_run_report summary is missing"]
 
 
 def _find_report_ser(report: dict[str, Any]) -> Any:

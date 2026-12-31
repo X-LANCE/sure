@@ -1431,6 +1431,7 @@ def run_eval(
         "dataset_total_samples": dataset_total,
         "evaluated_samples": evaluated_samples,
         "artifacts": manifest["artifacts"],
+        "summary": summary,
         "next_action": "Review score differences across selected pipelines.",
         "notes": [
             "No model server was started and no inference was run.",
