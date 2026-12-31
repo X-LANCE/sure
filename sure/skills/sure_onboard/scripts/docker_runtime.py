@@ -1,51 +1,51 @@
 #!/usr/bin/env python3
-"""Resolve the host Docker CLI used by SURE onboard container packaging."""
+"""Resolve the host Docker CLI used by SURE onboard container packaging.
+
+The implementation lives in ``sure/runtime/docker_runtime.py`` so onboard,
+infer, and approve cannot drift apart again; this module only fixes the stage
+name and keeps the historical entrypoint.
+"""
 
 from __future__ import annotations
 
-import os
 import shutil
 import sys
 from pathlib import Path
 from typing import Callable
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-ONBOARD_DOCKER_BIN_ENV = "SURE_ONBOARD_DOCKER_BIN"
-SHARED_DOCKER_BIN_ENV = "SURE_DOCKER_BIN"
-SYSTEM_DOCKER_CANDIDATES = (
-    Path("/usr/bin/docker"),
-    Path("/usr/local/bin/docker"),
-    Path("/bin/docker"),
+from sure.runtime.docker_runtime import (  # noqa: E402
+    SHARED_DOCKER_BIN_ENV,
+    STAGE_DOCKER_BIN_ENV,
+    SYSTEM_DOCKER_CANDIDATES,
+    DockerError,
+    resolve_docker_runtime,
 )
 
 
-def _executable_file(path: Path) -> bool:
-    return path.is_file() and os.access(path, os.X_OK)
+ONBOARD_DOCKER_BIN_ENV = STAGE_DOCKER_BIN_ENV["onboard"]
 
 
-def resolve_docker_binary(*, which: Callable[[str], str | None] = shutil.which) -> str:
-    for env_name in (ONBOARD_DOCKER_BIN_ENV, SHARED_DOCKER_BIN_ENV):
-        override = os.environ.get(env_name, "").strip()
-        if not override:
-            continue
-        path = Path(override).expanduser()
-        if not path.is_absolute():
-            raise ValueError(f"{env_name} must be an absolute path")
-        if not _executable_file(path):
-            raise ValueError(f"{env_name} is not executable: {path}")
-        return str(path)
-
-    for candidate in SYSTEM_DOCKER_CANDIDATES:
-        if _executable_file(candidate):
-            return str(candidate)
-
-    return which("docker") or "docker"
+def resolve_docker_binary(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    repo_root: Path | None = None,
+) -> str:
+    return resolve_docker_runtime(
+        "onboard",
+        which=which,
+        repo_root=repo_root if repo_root is not None else REPO_ROOT,
+        candidates=SYSTEM_DOCKER_CANDIDATES,
+    ).binary
 
 
 def main() -> int:
     try:
         print(resolve_docker_binary())
-    except ValueError as exc:
+    except (DockerError, ValueError) as exc:
         print(f"DOCKER_RUNTIME failed: {exc}", file=sys.stderr)
         return 1
     return 0

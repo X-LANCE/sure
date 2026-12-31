@@ -66,11 +66,15 @@ class ApprovalFlowTests(unittest.TestCase):
     def build_python_bundle(
         self,
         validate_content: str = (
-            "import os\n"
+            "import json\n"
             "from pathlib import Path\n"
-            "output = os.environ.get('SURE_VALIDATION_OUTPUT_DIR')\n"
-            "assert output\n"
-            "Path(output, 'smoke.json').write_text('{}')\n"
+            "model_dir = Path(__file__).resolve().parent\n"
+            "artifacts = model_dir / 'artifacts'\n"
+            "artifacts.mkdir(parents=True, exist_ok=True)\n"
+            "for stage in ('import', 'load', 'infer', 'contract'):\n"
+            "    (artifacts / f'{stage}_result.json').write_text(\n"
+            "        json.dumps({stage + '_passed': True, 'model_dir': str(model_dir)}) + '\\n'\n"
+            "    )\n"
             "print('validation passed')\n"
         ),
     ) -> None:
@@ -292,7 +296,13 @@ class ApprovalFlowTests(unittest.TestCase):
         mutating_validate = (
             "import json\n"
             "from pathlib import Path\n"
-            "Path('artifacts/import_result.json').write_text(json.dumps({'import_passed': True}) + '\\n')\n"
+            "model_dir = Path(__file__).resolve().parent\n"
+            "artifacts = model_dir / 'artifacts'\n"
+            "artifacts.mkdir(parents=True, exist_ok=True)\n"
+            "for stage in ('import', 'load', 'infer', 'contract'):\n"
+            "    (artifacts / f'{stage}_result.json').write_text(\n"
+            "        json.dumps({stage + '_passed': True, 'model_dir': str(model_dir)}) + '\\n'\n"
+            "    )\n"
             "print('validation passed')\n"
         )
         self.build_python_bundle(validate_content=mutating_validate)

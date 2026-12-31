@@ -7,7 +7,7 @@ description: Adapt and validate a model, then seal either the default digest-pin
 
 Onboard or repair a model into a reproducible inference unit. The state machine lives in `hooks/state-machine.ts`; this document is what the agent reads to drive each unit.
 
-Docker packaging resolves the host CLI via `SURE_ONBOARD_DOCKER_BIN`, then shared `SURE_DOCKER_BIN`, then system paths, then `PATH` (`scripts/docker_runtime.py`).
+Docker packaging resolves the host CLI via `SURE_ONBOARD_DOCKER_BIN`, then shared `SURE_DOCKER_BIN`, then the repository pin `.sure/docker-bin`, then system paths, then `PATH` (`scripts/docker_runtime.py`, one implementation shared with inference and approval). The pin is a path, absolute or relative to the repository root; an invalid pin fails the gate instead of silently falling back.
 
 **Prerequisite**: run `/sure_init` first to select an agent, configure auth, and validate the environment for this project.
 
