@@ -10,8 +10,10 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SCRIPTS.parents[1] / "sure_eval" / "scripts"))
 
 import asr_ser_validation as validation  # noqa: E402
+import check_eval_run_report as eval_gate  # noqa: E402
 import check_run_report  # noqa: E402
 import run_eval  # noqa: E402
 
@@ -188,14 +190,10 @@ class CheckRunReportSerTests(unittest.TestCase):
             self.assertTrue(check_run_report._validate_payload_asr_ser(root, [row], []))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class MainReportSummaryTests(unittest.TestCase):
     def test_scratch_report_without_summary_falls_back_to_manifest(self) -> None:
-        sys.path.insert(0, str(SCRIPTS.parents[1] / "sure_eval" / "scripts"))
-        import check_eval_run_report as eval_gate
 
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
@@ -241,3 +239,93 @@ class MainReportSummaryTests(unittest.TestCase):
                     run_report={"summary": summary},
                 )
             )
+
+
+
+class AgentSnapshotAndManifestTests(unittest.TestCase):
+    def test_relocate_prediction_manifests(self) -> None:
+        sys.path.insert(0, str(SCRIPTS.parents[1] / "sure_agent_eval" / "scripts"))
+        import run_agent_eval
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch"
+            batch = root / "batch"
+            (scratch / "predictions").mkdir(parents=True)
+            (batch / "predictions").mkdir(parents=True)
+            pred = scratch / "predictions" / "d.txt"
+            pred.write_text("a\thello\n", encoding="utf-8")
+            (batch / "predictions" / "d.txt").write_bytes(pred.read_bytes())
+            digest = hashlib.sha256(pred.read_bytes()).hexdigest()
+            manifest = {
+                "run_dir": str(scratch),
+                "predictions_dir": str(scratch / "predictions"),
+                "datasets": [
+                    {
+                        "dataset": "d",
+                        "txt": str(pred),
+                        "jsonl": None,
+                        "txt_sha256": digest,
+                        "jsonl_sha256": None,
+                    }
+                ],
+            }
+            conversion = {
+                "run_dir": str(scratch),
+                "predictions_dir": str(scratch / "predictions"),
+                "datasets": [
+                    {
+                        "dataset": "d",
+                        "source_artifacts": {"compatibility_tsv": str(pred), "structured_jsonl": None},
+                        "steps": [{"input": str(pred), "output": str(pred)}],
+                    }
+                ],
+            }
+            (batch / "predictions" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (batch / "predictions" / "conversion_manifest.json").write_text(
+                json.dumps(conversion), encoding="utf-8"
+            )
+            run_agent_eval._relocate_prediction_manifests(scratch=scratch, batch_dir=batch)
+            relocated = json.loads((batch / "predictions" / "manifest.json").read_text())
+            converted = json.loads((batch / "predictions" / "conversion_manifest.json").read_text())
+            self.assertNotIn(str(scratch), json.dumps(relocated))
+            self.assertNotIn(str(scratch), json.dumps(converted))
+            self.assertEqual(relocated["datasets"][0]["txt"], "predictions/d.txt")
+            self.assertEqual(converted["datasets"][0]["steps"][0]["input"], "predictions/d.txt")
+            self.assertTrue((batch / "predictions" / "d.txt").is_file())
+
+    def test_placeholder_allowed_only_without_asr_results(self) -> None:
+        sys.path.insert(0, str(SCRIPTS.parents[1] / "sure_agent_eval" / "scripts"))
+        import check_agent_eval_report as agent_gate
+
+        placeholder = "## ASR Derived Metrics\n\n| Dataset | Metric | Pipeline | SER ↓ | Sentence Errors | Sentences | Scored/Selected | Source |\n|---|---:|---|---:|---:|---:|---:|---|\n| N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |\n"
+        non_asr_row = {"dataset": "d", "task": "S2TT", "metric": "bleu", "pipeline_id": "p", "result": {"score": 1.0}}
+        self.assertEqual(
+            agent_gate._validate_asr_snapshot_table(placeholder, {("d", "bleu", "p"): non_asr_row}),
+            [],
+        )
+        asr_row = {
+            "dataset": "d",
+            "task": "ASR",
+            "metric": "wer",
+            "pipeline_id": "p",
+            "num_samples": 2,
+            "result": {"score": 0.5},
+            "derived_metrics": {"ser": SER},
+        }
+        self.assertTrue(agent_gate._validate_asr_snapshot_table(placeholder, {("d", "wer", "p"): asr_row}))
+
+        table = (
+            "## ASR Derived Metrics\n\n"
+            "| Dataset | Metric | Pipeline | SER ↓ | Sentence Errors | Sentences | Scored/Selected | Source |\n"
+            "|---|---:|---|---:|---:|---:|---:|---|\n"
+            "| d | wer | p | 60.00% | 3 | 5 | 2 | engine_report |\n"
+        )
+        self.assertTrue(
+            agent_gate._validate_asr_snapshot_table(
+                table, {("d", "wer", "p"): {**asr_row, "num_samples": 999}}
+            )
+        )
+
+if __name__ == "__main__":
+    unittest.main()

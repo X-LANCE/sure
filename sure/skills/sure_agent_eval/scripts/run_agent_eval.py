@@ -13,6 +13,7 @@ run artifacts. Evaluation-only: this script never starts a model.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -89,6 +90,74 @@ def _failed_report(
     }
     _write_json(Path(args.run_dir) / "artifacts" / "eval_run_report.json", report)
     return report
+
+
+def _relocate_manifest_path(value: Any, *, scratch: Path, batch_dir: Path) -> Any:
+    if not isinstance(value, str) or not value:
+        return value
+    source = Path(value)
+    if not source.is_absolute():
+        return value.replace(os.sep, "/")
+    try:
+        relative = source.resolve().relative_to(scratch.resolve())
+    except ValueError:
+        return value
+    destination = batch_dir / relative
+    if source.is_file() and not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    return relative.as_posix()
+
+
+def _relocate_prediction_manifests(*, scratch: Path, batch_dir: Path) -> None:
+    pred_dir = batch_dir / "predictions"
+    manifest_path = pred_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = _read_json(manifest_path)
+        manifest["run_dir"] = "."
+        manifest["predictions_dir"] = "predictions"
+        for entry in manifest.get("datasets") or []:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("txt", "jsonl"):
+                if entry.get(key):
+                    entry[key] = _relocate_manifest_path(entry[key], scratch=scratch, batch_dir=batch_dir)
+            for path_key, sha_key in (("txt", "txt_sha256"), ("jsonl", "jsonl_sha256")):
+                if not entry.get(path_key):
+                    continue
+                target = batch_dir / str(entry[path_key])
+                expected = entry.get(sha_key)
+                if not target.is_file():
+                    raise ValueError(f"relocated prediction manifest target is missing: {target}")
+                if expected:
+                    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                    if digest != expected:
+                        raise ValueError(f"relocated prediction manifest digest mismatch: {target}")
+        _write_json(manifest_path, manifest)
+    conversion_path = pred_dir / "conversion_manifest.json"
+    if conversion_path.is_file():
+        conversion = _read_json(conversion_path)
+        conversion["run_dir"] = "."
+        conversion["predictions_dir"] = "predictions"
+        for entry in conversion.get("datasets") or []:
+            if not isinstance(entry, dict):
+                continue
+            source_artifacts = entry.get("source_artifacts")
+            if isinstance(source_artifacts, dict):
+                for key, value in list(source_artifacts.items()):
+                    source_artifacts[key] = _relocate_manifest_path(
+                        value, scratch=scratch, batch_dir=batch_dir
+                    )
+            steps = entry.get("steps")
+            if isinstance(steps, list):
+                for step in steps:
+                    if isinstance(step, dict):
+                        for key in ("input", "output"):
+                            if step.get(key):
+                                step[key] = _relocate_manifest_path(
+                                    step[key], scratch=scratch, batch_dir=batch_dir
+                                )
+        _write_json(conversion_path, conversion)
 
 
 def _strip_invalid_context_paths(value: Any) -> Any:
@@ -352,6 +421,7 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
                 shutil.rmtree(destination_predictions)
             shutil.copytree(scratch / "predictions", destination_predictions)
         shutil.copy2(scratch / "validation_payload.json", batch_dir / "validation_payload.json")
+        _relocate_prediction_manifests(scratch=scratch, batch_dir=batch_dir)
         localized_payload = _strip_invalid_context_paths(run_eval._strip_transient_metadata(payload))
         _write_json(batch_dir / "evaluation_payload.json", localized_payload)
         if (

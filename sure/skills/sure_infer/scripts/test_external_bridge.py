@@ -387,8 +387,6 @@ class BridgePipeEncodingTests(unittest.TestCase):
 
 
 def _fake_asr_publish_engine(root: Path, *, tamper: bool = False) -> Path:
-    import hashlib
-
     package = root / "src" / "sure_eval" / "evaluation"
     package.mkdir(parents=True)
     (root / "src" / "sure_eval" / "__init__.py").write_text("", encoding="utf-8")

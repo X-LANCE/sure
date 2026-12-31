@@ -13,6 +13,7 @@ from. A failed report is a valid outcome when it carries an error_code.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -160,37 +161,59 @@ def gate_errors(run_dir: Path, report_path: Path) -> list[str]:
     errors.extend(_validate_agent_report_rows(batch_dir, payload_by_key, len(report_snapshot_text) > 0))
     if report_snapshot_text:
         errors.extend(_validate_asr_snapshot_table(report_snapshot_text, payload_by_key))
+        errors.extend(_validate_snapshot_other_tables(report_snapshot_text, payload_by_key, batch_dir))
     return errors
+
+
+def _markdown_section_rows(text: str, heading: str) -> list[list[str]]:
+    lines = text.splitlines()
+    try:
+        start = lines.index(heading)
+    except ValueError:
+        return []
+    rows: list[list[str]] = []
+    for line in lines[start + 1 :]:
+        if line.startswith("## "):
+            break
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip().strip("`") for cell in stripped.strip("|").split("|")]
+        if all(set(cell) <= set("-: ") for cell in cells if cell) or cells[:1] in (["Dataset"], ["dataset"]):
+            continue
+        rows.append(cells)
+    return rows
 
 
 def _validate_asr_snapshot_table(
     text: str, payload_by_key: dict[tuple[str, str, str], dict[str, Any]]
 ) -> list[str]:
     errors: list[str] = []
-    lines = text.splitlines()
-    try:
-        start = lines.index("## ASR Derived Metrics")
-    except ValueError:
-        if any(is_transcript_asr_result(row) for row in payload_by_key.values()):
-            return ["report_snapshot.md is missing the ASR Derived Metrics section"]
+    expected_keys = {
+        key for key, row in payload_by_key.items() if is_transcript_asr_result(row)
+    }
+    has_section = "## ASR Derived Metrics" in text.splitlines()
+    rows = _markdown_section_rows(text, "## ASR Derived Metrics")
+    if not expected_keys:
+        if not has_section:
+            return errors
+        canonical_placeholder = all(
+            len(cells) == 8 and all(cell == "N/A" for cell in cells) for cells in rows
+        )
+        if rows and not canonical_placeholder:
+            errors.append("report_snapshot.md ASR table has data rows without transcript ASR results")
         return errors
-    table_lines: list[str] = []
-    for line in lines[start + 1 :]:
-        if line.startswith("## "):
-            break
-        if line.strip().startswith("|"):
-            table_lines.append(line.strip())
-    if len(table_lines) < 2:
-        if any(is_transcript_asr_result(row) for row in payload_by_key.values()):
-            return ["report_snapshot.md ASR Derived Metrics table is missing"]
-        return errors
+    if not has_section:
+        return ["report_snapshot.md is missing the ASR Derived Metrics section"]
+    if not rows:
+        return ["report_snapshot.md ASR Derived Metrics table is missing"]
     rows_seen: dict[tuple[str, str, str], int] = {}
-    for line in table_lines:
-        cells = [cell.strip().strip("`") for cell in line.strip("|").split("|")]
-        if not cells or cells[0] in {"Dataset", "dataset"} or all(set(c) <= set("-: ") for c in cells):
-            continue
+    for cells in rows:
         if len(cells) < 8:
             errors.append("report_snapshot.md ASR Derived Metrics row has too few columns")
+            continue
+        if all(cell == "N/A" for cell in cells):
+            errors.append("report_snapshot.md ASR table has an N/A placeholder despite transcript ASR results")
             continue
         key = (cells[0], cells[1], cells[2])
         rows_seen[key] = rows_seen.get(key, 0) + 1
@@ -206,6 +229,7 @@ def _validate_asr_snapshot_table(
                 3: expected_display,
                 4: str(ser.get("sentence_errors")),
                 5: str(ser.get("num_sentences")),
+                6: str(payload_row.get("num_samples")),
                 7: str(ser.get("source")),
             }
             for index, value in expected.items():
@@ -216,18 +240,104 @@ def _validate_asr_snapshot_table(
                     )
         else:
             errors.append(f"report_snapshot.md ASR table row for {key[0]}/{key[1]}/{key[2]} lacks SER")
-    expected_keys = {
-        key for key, row in payload_by_key.items() if is_transcript_asr_result(row)
-    }
-    if expected_keys:
-        for key in sorted(expected_keys):
-            count = rows_seen.get(key, 0)
-            if count == 0:
-                errors.append(f"report_snapshot.md ASR table is missing {key[0]}/{key[1]}/{key[2]}")
-            elif count > 1:
-                errors.append(f"report_snapshot.md ASR table has duplicate row for {key[0]}/{key[1]}/{key[2]}")
+    for key in sorted(expected_keys):
+        count = rows_seen.get(key, 0)
+        if count == 0:
+            errors.append(f"report_snapshot.md ASR table is missing {key[0]}/{key[1]}/{key[2]}")
+        elif count > 1:
+            errors.append(f"report_snapshot.md ASR table has duplicate row for {key[0]}/{key[1]}/{key[2]}")
     return errors
 
+
+def _report_rows_by_key(batch_dir: Path) -> dict[tuple[str, str, str], dict[str, Any]]:
+    out: dict[tuple[str, str, str], dict[str, Any]] = {}
+    path = batch_dir / "report.jsonl"
+    if not path.is_file():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        dataset = row.get("dataset") if isinstance(row.get("dataset"), dict) else {}
+        metric = row.get("metric") if isinstance(row.get("metric"), dict) else {}
+        pipeline = row.get("pipeline") if isinstance(row.get("pipeline"), dict) else {}
+        key = (
+            str(dataset.get("name") or ""),
+            str(metric.get("name") or ""),
+            str(pipeline.get("pipeline_id") or ""),
+        )
+        out.setdefault(key, row)
+    return out
+
+
+def _validate_snapshot_other_tables(
+    text: str, payload_by_key: dict[tuple[str, str, str], dict[str, Any]], batch_dir: Path
+) -> list[str]:
+    errors: list[str] = []
+    report_rows = _report_rows_by_key(batch_dir)
+    summary_rows = _markdown_section_rows(text, "## Result Summary")
+    detail_rows = _markdown_section_rows(text, "## Metric Details")
+    per_dataset_rows = _markdown_section_rows(text, "## Per-Dataset Test Results")
+    summary_by_key: dict[tuple[str, str], list[str]] = {}
+    for cells in summary_rows:
+        if len(cells) < 7:
+            continue
+        summary_by_key[(cells[0], cells[4])] = cells
+    detail_by_key: dict[tuple[str, str], list[str]] = {}
+    for cells in detail_rows:
+        if len(cells) < 5:
+            continue
+        detail_by_key[(cells[0], cells[1])] = cells
+    per_dataset_by_key: dict[tuple[str, str], list[str]] = {}
+    for cells in per_dataset_rows:
+        if len(cells) < 4:
+            continue
+        per_dataset_by_key[(cells[0], cells[1])] = cells
+    for key, payload_row in payload_by_key.items():
+        dataset, metric, _pipeline_id = key
+        report_row = report_rows.get(key)
+        if report_row is None:
+            continue
+        metric_doc = report_row.get("metric") if isinstance(report_row.get("metric"), dict) else {}
+        expected_display = str(metric_doc.get("display")) if metric_doc.get("display") is not None else None
+        expected_raw = str(metric_doc.get("score")) if metric_doc.get("score") is not None else None
+        summary_cells = summary_by_key.get((dataset, metric))
+        if summary_cells is not None and expected_display is not None:
+            if summary_cells[5] != expected_display:
+                errors.append(
+                    f"report_snapshot.md Result Summary score for {dataset}/{metric} is "
+                    f"{summary_cells[5]!r}, expected {expected_display!r}"
+                )
+        detail_cells = detail_by_key.get((dataset, metric))
+        if detail_cells is not None:
+            if expected_display is not None and detail_cells[3] != expected_display:
+                errors.append(
+                    f"report_snapshot.md Metric Details display score for {dataset}/{metric} is "
+                    f"{detail_cells[3]!r}, expected {expected_display!r}"
+                )
+            if expected_raw is not None and detail_cells[4] != expected_raw:
+                errors.append(
+                    f"report_snapshot.md Metric Details raw score for {dataset}/{metric} is "
+                    f"{detail_cells[4]!r}, expected {expected_raw!r}"
+                )
+        per_cells = per_dataset_by_key.get((dataset, metric))
+        if per_cells is not None:
+            if expected_display is not None and per_cells[2] != expected_display:
+                errors.append(
+                    f"report_snapshot.md Per-Dataset display score for {dataset}/{metric} is "
+                    f"{per_cells[2]!r}, expected {expected_display!r}"
+                )
+            if expected_raw is not None and per_cells[3] != expected_raw:
+                errors.append(
+                    f"report_snapshot.md Per-Dataset raw score for {dataset}/{metric} is "
+                    f"{per_cells[3]!r}, expected {expected_raw!r}"
+                )
+    return errors
 
 def _validate_agent_report_rows(
     batch_dir: Path,
@@ -344,7 +454,6 @@ def _validate_metric_artifacts(
                 meta = payload_row.get("sample_report_meta") if isinstance(payload_row.get("sample_report_meta"), dict) else {}
                 expected_sha = meta.get("sample_report_sha256")
                 if expected_sha and sample_path.is_file():
-                    import hashlib
                     if hashlib.sha256(sample_path.read_bytes()).hexdigest() != expected_sha:
                         errors.append(f"{label}: sample_report digest differs from sample_report_sha256")
             report_value = artifacts.get("report")
