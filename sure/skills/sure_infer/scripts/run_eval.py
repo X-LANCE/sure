@@ -33,6 +33,7 @@ from import_prediction_source import import_predictions
 from evaluation_capabilities import default_metrics_for_task_language
 from generate_report_snapshot import build_snapshot
 from resolve_evaluation_engine import git_environment, git_repo_root, resolve_engine_root
+from asr_ser_validation import validate_publish_snapshot
 from resolve_prediction_source import (
     APPROVED_MODELS_ROOT,
     APPROVED_RESULTS_ROOT,
@@ -255,10 +256,43 @@ def _rewrite_json_paths(text: str, replacement: tuple[str, str], *, jsonl: bool)
         return None
 
 
+TRANSIENT_ENGINE_DIR = ".asr_transactions"
+TRANSIENT_METADATA_KEYS = {"snapshot_dir"}
+
+
+def _strip_transient_metadata(value: Any, *, parent_key: str | None = None) -> Any:
+    """Drop only explicit transient path metadata; never inspect text values."""
+    if isinstance(value, list):
+        return [_strip_transient_metadata(item, parent_key=parent_key) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if key in TRANSIENT_METADATA_KEYS:
+                continue
+            if key == "asr_publish" and isinstance(item, dict):
+                out[key] = {
+                    sub_key: _strip_transient_metadata(sub_item, parent_key=sub_key)
+                    for sub_key, sub_item in item.items()
+                    if sub_key in {"transaction_id", "files"}
+                }
+                continue
+            if key == "sample_scores" and isinstance(item, dict):
+                out[key] = {
+                    sub_key: _strip_transient_metadata(sub_item, parent_key=sub_key)
+                    for sub_key, sub_item in item.items()
+                    if sub_key not in {"path", "snapshot_dir"}
+                }
+                continue
+            out[key] = _strip_transient_metadata(item, parent_key=key)
+        return out
+    return value
+
+
 def _copy_tree(source: Path, destination: Path, *, path_replacements: tuple[str, str] | None = None) -> None:
     source = source.resolve()
     destination.mkdir(parents=True, exist_ok=False)
     for current, directory_names, file_names in os.walk(source, followlinks=False):
+        directory_names[:] = [name for name in directory_names if name != TRANSIENT_ENGINE_DIR]
         current_path = Path(current)
         relative = current_path.relative_to(source)
         target_dir = destination / relative
@@ -266,11 +300,20 @@ def _copy_tree(source: Path, destination: Path, *, path_replacements: tuple[str,
         for name in [*directory_names, *file_names]:
             if (current_path / name).is_symlink():
                 raise ValueError(f"artifact trees must not contain symlinks: {current_path / name}")
+        engine_output_dir = (current_path / "asr_outputs.json").is_file()
         for name in file_names:
             source_file = current_path / name
             target_file = target_dir / name
             suffix = source_file.suffix.lower()
-            if path_replacements and suffix in {".json", ".jsonl", ".yaml", ".yml", ".md"}:
+            byte_copy = (
+                (relative.parts and relative.parts[0] == "sample_reports")
+                or name in {"sample_scores.jsonl", "asr_outputs.json"}
+                or engine_output_dir
+                or name == "report.json" and engine_output_dir
+            )
+            if byte_copy:
+                shutil.copy2(source_file, target_file)
+            elif path_replacements and suffix in {".json", ".jsonl", ".yaml", ".yml", ".md"}:
                 raw = source_file.read_bytes()
                 try:
                     text = raw.decode("utf-8")
@@ -284,6 +327,22 @@ def _copy_tree(source: Path, destination: Path, *, path_replacements: tuple[str,
                     )
                     if rewritten is None:
                         rewritten = text.replace(*path_replacements)
+                    if suffix in {".json", ".jsonl"}:
+                        try:
+                            if suffix == ".jsonl":
+                                lines = [line for line in rewritten.split("\n") if line.strip()]
+                                rewritten = "".join(
+                                    json_line(_strip_transient_metadata(json.loads(line))) + "\n"
+                                    for line in lines
+                                )
+                            else:
+                                rewritten = json.dumps(
+                                    _strip_transient_metadata(json.loads(rewritten)),
+                                    indent=2,
+                                    ensure_ascii=False,
+                                ) + "\n"
+                        except json.JSONDecodeError:
+                            pass
                     target_file.write_text(rewritten, encoding="utf-8")
                     shutil.copystat(source_file, target_file)
             else:
@@ -555,6 +614,63 @@ def _reval_report_rows(
     return rows
 
 
+def _verify_batch_digests(batch_dir: Path, rows: list[dict[str, Any]], batch_relative: Path) -> None:
+    for manifest_path in batch_dir.rglob("asr_outputs.json"):
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+        for name, expected in files.items():
+            candidate = manifest_path.parent / str(name)
+            if not candidate.is_file() or not isinstance(expected, dict):
+                raise ValueError(f"engine manifest file is missing or invalid: {candidate}")
+            if candidate.stat().st_size != expected.get("size_bytes"):
+                raise ValueError(f"engine manifest file size mismatch: {candidate}")
+            if _sha256(candidate) != expected.get("sha256"):
+                raise ValueError(f"engine manifest file digest mismatch: {candidate}")
+    for row in rows:
+        meta = row.get("sample_report_meta") if isinstance(row.get("sample_report_meta"), dict) else {}
+        expected_sha = meta.get("sample_report_sha256")
+        if not expected_sha:
+            continue
+        artifacts = row.get("artifacts") if isinstance(row.get("artifacts"), dict) else {}
+        sample_report = artifacts.get("sample_report")
+        if not sample_report:
+            raise ValueError("sample_report_meta exists without artifacts.sample_report")
+        relative = Path(str(sample_report))
+        try:
+            relative = relative.relative_to(batch_relative)
+        except ValueError:
+            pass
+        candidate = batch_dir / relative
+        if not candidate.is_file() or _sha256(candidate) != expected_sha:
+            raise ValueError(f"sample report digest mismatch: {candidate}")
+
+
+def _verify_current_asr_snapshots(run_dir: Path) -> None:
+    payload_path = run_dir / "evaluation_payload.json"
+    if not payload_path.is_file():
+        return
+    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    for row in payload.get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        sample_scores = row.get("sample_scores") if isinstance(row.get("sample_scores"), dict) else {}
+        snapshot = sample_scores.get("snapshot_dir")
+        if not snapshot:
+            continue
+        publish = {
+            "transaction_id": sample_scores.get("transaction_id"),
+            "snapshot_dir": snapshot,
+        }
+        errors = validate_publish_snapshot(publish)
+        if errors:
+            raise ValueError("; ".join(errors))
+
+
 def append_staging_bundle(
     *,
     source_result_dir: Path,
@@ -619,6 +735,8 @@ def append_staging_bundle(
         persisted_artifacts: dict[str, str] = {}
         for key, raw_path in scratch_artifacts.items():
             artifact = Path(raw_path).resolve()
+            if TRANSIENT_ENGINE_DIR in artifact.parts:
+                continue
             if not artifact.exists():
                 raise FileNotFoundError(f"required scratch artifact is missing: {key}={artifact}")
             try:
@@ -647,6 +765,7 @@ def append_staging_bundle(
                     record_ids=requested_record_ids,
                     artifact_paths=persisted_artifacts,
                 )
+                _verify_batch_digests(temporary_batch, localized_rows, batch_relative)
                 _write_json(temporary_batch / "artifact_manifest.json", manifest)
                 _fsync_tree(temporary_batch)
                 os.replace(temporary_batch, batch_dir)
@@ -656,6 +775,7 @@ def append_staging_bundle(
                 if temporary_batch.exists():
                     shutil.rmtree(temporary_batch)
         manifest = _validate_artifact_manifest(batch_dir, batch_id)
+        _verify_batch_digests(batch_dir, localized_rows, batch_relative)
         if manifest.get("source_report_sha256") != source_report_sha256:
             raise ValueError(f"persisted artifact bundle is based on a different approved report: {batch_dir}")
         if manifest.get("record_ids") != sorted(requested_record_ids):
@@ -921,6 +1041,7 @@ def _summary(payload: dict[str, Any]) -> dict[str, Any]:
                 "pipeline_id": row.get("pipeline_id"),
                 "nodes": row.get("nodes") or (row.get("pipeline") or {}).get("nodes"),
                 "score": score,
+                **({"derived_metrics": row["derived_metrics"]} if isinstance(row.get("derived_metrics"), dict) and row.get("derived_metrics") else {}),
             }
         )
     comparisons = []
@@ -1310,6 +1431,7 @@ def run_eval(
         "dataset_total_samples": dataset_total,
         "evaluated_samples": evaluated_samples,
         "artifacts": manifest["artifacts"],
+        "summary": summary,
         "next_action": "Review score differences across selected pipelines.",
         "notes": [
             "No model server was started and no inference was run.",
@@ -1341,6 +1463,7 @@ def run_eval(
             local_results_root,
             str(source_payload["source_result_relative_path"]),
         )
+    _verify_current_asr_snapshots(run_dir)
     scratch_artifacts = manifest["artifacts"] | {
         "model_eval_manifest": str(run_dir / "model_eval_manifest.json"),
         "main_agent_run_report": str(run_dir / "main_agent_run_report.json"),

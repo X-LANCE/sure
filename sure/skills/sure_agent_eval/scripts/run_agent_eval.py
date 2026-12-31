@@ -13,6 +13,7 @@ run artifacts. Evaluation-only: this script never starts a model.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -30,6 +31,7 @@ sys.path.insert(0, str(SURE_INFER_SCRIPTS))
 sys.path.insert(0, str(HARNESS_ROOT))
 
 import run_eval  # noqa: E402
+from asr_ser_validation import is_transcript_asr_result  # noqa: E402
 
 EVAL_REPORT_SCHEMA = "sure.agent_eval.eval_run_report.v1"
 
@@ -88,6 +90,165 @@ def _failed_report(
     }
     _write_json(Path(args.run_dir) / "artifacts" / "eval_run_report.json", report)
     return report
+
+
+def _relocate_manifest_path(value: Any, *, scratch: Path, batch_dir: Path) -> Any:
+    if not isinstance(value, str) or not value:
+        return value
+    source = Path(value)
+    if not source.is_absolute():
+        return value.replace(os.sep, "/")
+    try:
+        relative = source.resolve().relative_to(scratch.resolve())
+    except ValueError:
+        return value
+    destination = batch_dir / relative
+    if source.is_file() and not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    return relative.as_posix()
+
+
+def _relocate_prediction_manifests(*, scratch: Path, batch_dir: Path) -> None:
+    pred_dir = batch_dir / "predictions"
+    manifest_path = pred_dir / "manifest.json"
+    if manifest_path.is_file():
+        manifest = _read_json(manifest_path)
+        manifest["run_dir"] = "."
+        manifest["predictions_dir"] = "predictions"
+        for entry in manifest.get("datasets") or []:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("txt", "jsonl"):
+                if entry.get(key):
+                    entry[key] = _relocate_manifest_path(entry[key], scratch=scratch, batch_dir=batch_dir)
+            for path_key, sha_key in (("txt", "txt_sha256"), ("jsonl", "jsonl_sha256")):
+                if not entry.get(path_key):
+                    continue
+                target = batch_dir / str(entry[path_key])
+                expected = entry.get(sha_key)
+                if not target.is_file():
+                    raise ValueError(f"relocated prediction manifest target is missing: {target}")
+                if expected:
+                    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                    if digest != expected:
+                        raise ValueError(f"relocated prediction manifest digest mismatch: {target}")
+        _write_json(manifest_path, manifest)
+    conversion_path = pred_dir / "conversion_manifest.json"
+    if conversion_path.is_file():
+        conversion = _read_json(conversion_path)
+        conversion["run_dir"] = "."
+        conversion["predictions_dir"] = "predictions"
+        for entry in conversion.get("datasets") or []:
+            if not isinstance(entry, dict):
+                continue
+            source_artifacts = entry.get("source_artifacts")
+            if isinstance(source_artifacts, dict):
+                for key, value in list(source_artifacts.items()):
+                    source_artifacts[key] = _relocate_manifest_path(
+                        value, scratch=scratch, batch_dir=batch_dir
+                    )
+            steps = entry.get("steps")
+            if isinstance(steps, list):
+                for step in steps:
+                    if isinstance(step, dict):
+                        for key in ("input", "output"):
+                            if step.get(key):
+                                step[key] = _relocate_manifest_path(
+                                    step[key], scratch=scratch, batch_dir=batch_dir
+                                )
+        _write_json(conversion_path, conversion)
+
+
+def _strip_invalid_context_paths(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_strip_invalid_context_paths(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _strip_invalid_context_paths(item)
+            for key, item in value.items()
+            if key != "external_output_dir"
+        }
+    return value
+
+
+def _verify_agent_batch_layout(batch_dir: Path, scratch: Path) -> None:
+    for path in batch_dir.rglob("*"):
+        if ".asr_transactions" in path.parts:
+            raise ValueError(f"agent batch contains a transient transaction path: {path}")
+        if path.is_symlink():
+            raise ValueError(f"agent batch must not contain symlinks: {path}")
+    scratch_text = str(scratch.resolve())
+    for path in batch_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() in {".json", ".jsonl"}:
+            try:
+                if path.suffix.lower() == ".jsonl":
+                    values = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                else:
+                    values = [json.loads(path.read_text(encoding="utf-8"))]
+            except json.JSONDecodeError:
+                continue
+            if scratch_text in json.dumps(values, ensure_ascii=False):
+                raise ValueError(f"agent batch metadata still references scratch: {path}")
+        elif path.name == "report_snapshot.md":
+            text = path.read_text(encoding="utf-8")
+            if scratch_text in text or "scratch/evaluate" in text:
+                raise ValueError(f"agent batch snapshot still references scratch: {path}")
+
+
+def _persist_payload_artifacts(
+    *, scratch: Path, batch_dir: Path, payload: dict[str, Any]
+) -> None:
+    """Copy stable scoring artifacts into the batch and localize references."""
+
+    def localize(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: localize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [localize(item) for item in value]
+        if isinstance(value, str):
+            candidate = Path(value)
+            if candidate.is_absolute():
+                try:
+                    relative = candidate.resolve().relative_to(scratch.resolve())
+                except ValueError:
+                    return value
+                return relative.as_posix()
+            return value.replace(os.sep, "/")
+        return value
+
+    for row in payload.get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        artifacts = row.get("artifacts")
+        if not isinstance(artifacts, dict):
+            continue
+        for key, value in list(artifacts.items()):
+            if not isinstance(value, str) or not value:
+                continue
+            source = Path(value)
+            if not source.is_absolute():
+                source = scratch / source
+            if not source.exists():
+                if key in {"report", "pipeline_description", "sample_report"}:
+                    raise FileNotFoundError(f"referenced evaluation artifact is missing: {key}={source}")
+                continue
+            try:
+                relative = source.resolve().relative_to(scratch.resolve())
+            except ValueError:
+                continue
+            destination = batch_dir / relative
+            if source.is_dir():
+                if destination.exists():
+                    shutil.rmtree(destination)
+                shutil.copytree(source, destination)
+            else:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+            artifacts[key] = relative.as_posix()
+    payload["results"] = localize(payload.get("results") or [])
 
 
 def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
@@ -186,7 +347,7 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
             "--output",
             str(scratch / "evaluation_payload.json"),
             "--external-runs-dir",
-            str(batch_dir),
+            str(scratch / "external_runs"),
             "--evaluation-device",
             device,
             "--no-copy-source-report",
@@ -222,13 +383,19 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
             dataset = str(row.get("dataset") or "")
             result = row.get("result") if isinstance(row.get("result"), dict) else {}
             score = result.get("score")
-            grouped.setdefault(dataset, []).append(
-                {
-                    "metric": str(row.get("metric") or ""),
-                    "pipeline_id": str(row.get("pipeline_id") or ""),
-                    "score": score if isinstance(score, (int, float)) else None,
-                }
-            )
+            metric_row: dict[str, Any] = {
+                "metric": str(row.get("metric") or ""),
+                "pipeline_id": str(row.get("pipeline_id") or ""),
+                "score": score if isinstance(score, (int, float)) else None,
+            }
+            derived = row.get("derived_metrics")
+            if (
+                isinstance(derived, dict)
+                and isinstance(derived.get("ser"), dict)
+                and is_transcript_asr_result(row)
+            ):
+                metric_row["derived_metrics"] = derived
+            grouped.setdefault(dataset, []).append(metric_row)
         by_dataset = {str(item["dataset"]): item for item in spec["datasets"]}
         report_datasets = []
         for dataset in datasets:
@@ -243,8 +410,29 @@ def run_agent_eval(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
         # Persist the scoring evidence next to the engine's per-dataset outputs.
-        for artifact_name in ("validation_payload.json", "evaluation_payload.json"):
-            shutil.copy2(scratch / artifact_name, batch_dir / artifact_name)
+        _persist_payload_artifacts(scratch=scratch, batch_dir=batch_dir, payload=payload)
+        if (scratch / "report.jsonl").is_file():
+            shutil.copy2(scratch / "report.jsonl", batch_dir / "report.jsonl")
+        if (scratch / "protocol.yaml").is_file():
+            shutil.copy2(scratch / "protocol.yaml", batch_dir / "protocol.yaml")
+        if (scratch / "predictions").is_dir():
+            destination_predictions = batch_dir / "predictions"
+            if destination_predictions.exists():
+                shutil.rmtree(destination_predictions)
+            shutil.copytree(scratch / "predictions", destination_predictions)
+        shutil.copy2(scratch / "validation_payload.json", batch_dir / "validation_payload.json")
+        _relocate_prediction_manifests(scratch=scratch, batch_dir=batch_dir)
+        localized_payload = _strip_invalid_context_paths(run_eval._strip_transient_metadata(payload))
+        _write_json(batch_dir / "evaluation_payload.json", localized_payload)
+        if (
+            (batch_dir / "report.jsonl").is_file()
+            and (batch_dir / "protocol.yaml").is_file()
+        ):
+            snapshot_text = run_eval.build_snapshot(batch_dir)
+            (batch_dir / "report_snapshot.md").write_text(snapshot_text, encoding="utf-8")
+        elif (scratch / "report_snapshot.md").is_file():
+            shutil.copy2(scratch / "report_snapshot.md", batch_dir / "report_snapshot.md")
+        _verify_agent_batch_layout(batch_dir, scratch)
 
         report = {
             "schema": EVAL_REPORT_SCHEMA,

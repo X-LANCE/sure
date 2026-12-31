@@ -22,7 +22,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 from materialize_finish_manifest import SUCCESS_STATUSES, materialize_finish_manifest
+from asr_ser_validation import (
+    is_transcript_asr_result,
+    validate_sample_report_file,
+    validate_ser_object,
+)
 
 
 FAILURE_STATUSES = {"failed", "failure", "error"}
@@ -241,6 +250,79 @@ def _validate_protocol(root: Path) -> list[str]:
     return errors
 
 
+def _validate_payload_asr_ser(root: Path, results: list[Any], existing_errors: list[str]) -> list[str]:
+    errors: list[str] = []
+    report_rows: dict[tuple[str, str, str], dict[str, Any]] = {}
+    report_path = root / "report.jsonl"
+    if report_path.is_file():
+        try:
+            for row in _read_jsonl(report_path):
+                dataset = row.get("dataset") if isinstance(row.get("dataset"), dict) else {}
+                metric = row.get("metric") if isinstance(row.get("metric"), dict) else {}
+                pipeline = row.get("pipeline") if isinstance(row.get("pipeline"), dict) else {}
+                key = (
+                    str(dataset.get("name") or ""),
+                    str(metric.get("name") or ""),
+                    str(pipeline.get("pipeline_id") or ""),
+                )
+                report_rows[key] = row
+        except ValueError:
+            pass
+    for index, row in enumerate(results):
+        if not isinstance(row, dict):
+            continue
+        dataset = str(row.get("dataset") or "")
+        metric = str(row.get("metric") or "")
+        pipeline_id = str(row.get("pipeline_id") or "")
+        key = (dataset, metric, pipeline_id)
+        derived = row.get("derived_metrics") if isinstance(row.get("derived_metrics"), dict) else {}
+        ser = derived.get("ser")
+        if is_transcript_asr_result(row):
+            if ser is None:
+                errors.append(
+                    f"evaluation_payload results[{index}] is a transcript ASR result without derived_metrics.ser"
+                )
+            else:
+                errors.extend(
+                    validate_ser_object(ser, label=f"evaluation_payload results[{index}].derived_metrics.ser")
+                )
+                artifacts = row.get("artifacts") if isinstance(row.get("artifacts"), dict) else {}
+                sample_report = artifacts.get("sample_report")
+                if not sample_report:
+                    errors.append(
+                        f"evaluation_payload results[{index}] is missing artifacts.sample_report"
+                    )
+                else:
+                    sample_path = _artifact_path(root, sample_report, root / "missing-sample-report")
+                    errors.extend(
+                        validate_sample_report_file(
+                            sample_path,
+                            ser,
+                            label=f"evaluation_payload results[{index}].sample_report",
+                            expected_count=(row.get("sample_scores") or {}).get("count")
+                            if isinstance(row.get("sample_scores"), dict)
+                            else None,
+                            root=root,
+                        )
+                    )
+        elif ser is not None:
+            errors.extend(
+                validate_ser_object(ser, label=f"evaluation_payload results[{index}].derived_metrics.ser")
+            )
+        report_row = report_rows.get(key)
+        if report_row is not None:
+            report_ser = (
+                (report_row.get("derived_metrics") or {}).get("ser")
+                if isinstance(report_row.get("derived_metrics"), dict)
+                else None
+            )
+            if is_transcript_asr_result(row) and ser is not None and report_ser is None:
+                errors.append(f"report.jsonl row for {dataset}/{metric}/{pipeline_id} is missing SER")
+            elif ser is not None and report_ser is not None and report_ser != ser:
+                errors.append(f"report.jsonl row SER differs from evaluation_payload for {dataset}/{metric}/{pipeline_id}")
+    return errors
+
+
 def _validate_report_rows(root: Path, expected_count: int) -> list[str]:
     path = root / "report.jsonl"
     if not path.is_file():
@@ -262,6 +344,13 @@ def _validate_report_rows(root: Path, expected_count: int) -> list[str]:
         metric = row.get("metric") if isinstance(row.get("metric"), dict) else {}
         if metric and "higher_is_better" not in metric:
             errors.append(f"report.jsonl line {index} metric.higher_is_better is required")
+        derived = row.get("derived_metrics")
+        if isinstance(derived, dict) and "ser" in derived:
+            errors.extend(
+                validate_ser_object(derived.get("ser"), label=f"report.jsonl line {index} SER")
+            )
+        elif isinstance(derived, dict) and derived and row.get("derived_metrics_expected"):
+            errors.append(f"report.jsonl line {index} is missing derived_metrics.ser")
     return errors
 
 
@@ -356,6 +445,7 @@ def _validate_completed_artifacts(root: Path) -> list[str]:
     if not results:
         errors.append("evaluation_payload.json results must be a non-empty list")
 
+    errors.extend(_validate_payload_asr_ser(root, results, errors))
     errors.extend(_validate_protocol(root))
     errors.extend(_validate_report_rows(root, len(results)))
     errors.extend(_validate_snapshot(root))

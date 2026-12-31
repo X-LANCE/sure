@@ -231,3 +231,120 @@ class RunAgentEvalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunAgentEvalAsrSerTests(unittest.TestCase):
+    def test_asr_ser_and_artifacts_are_persisted(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        run_dir = root / "run"
+        artifacts = run_dir / "artifacts"
+        artifacts.mkdir(parents=True)
+        product_dir = root / "product"
+        write_bundle(product_dir)
+        spec = make_spec(product_dir)
+        spec["datasets"][0]["task"] = "ASR"
+        spec["metrics"] = ["wer"]
+        (artifacts / "agent_spec_resolved.json").write_text(json.dumps(spec), encoding="utf-8")
+        (artifacts / "execution_result.json").write_text(
+            json.dumps(
+                {
+                    "schema": "sure.agent_eval.execution_result.v1",
+                    "job_status": "succeeded",
+                    "exit_code": 0,
+                    "product_dir": str(product_dir),
+                    "agent": {"name": "demo_s2tt", "task": "s2tt"},
+                    "datasets": [{"dataset": DATASET, "expected": 2, "generated": 2}],
+                    "created_at": "2026-09-10T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        scratch = run_dir / "scratch" / "evaluate"
+        ser = {
+            "score": 0.5,
+            "sentence_errors": 1,
+            "num_sentences": 2,
+            "unit": "fraction",
+            "higher_is_better": False,
+            "source": "engine_report",
+            "definition": "errors / sentences",
+        }
+
+        def fake_runner(command, *, cwd=None, env=None):
+            if "--output" not in command:
+                return None
+            output = Path(command[command.index("--output") + 1])
+            if "validate_prediction_files" in command[1]:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text('{"is_valid": true}\n', encoding="utf-8")
+                return None
+            (scratch / "metrics" / DATASET / "wer").mkdir(parents=True, exist_ok=True)
+            (scratch / "metrics" / DATASET / "wer" / "report.json").write_text("{}", encoding="utf-8")
+            (scratch / "metrics" / DATASET / "wer" / "pipeline_description.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            (scratch / "sample_reports" / DATASET).mkdir(parents=True, exist_ok=True)
+            sample = scratch / "sample_reports" / DATASET / "wer.jsonl"
+            sample.write_text(
+                json.dumps(
+                    {
+                        "sentence_error": True,
+                        "details": {"all": 1, "cor": 0, "sub": 1, "del": 0, "ins": 0},
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "sentence_error": False,
+                        "details": {"all": 1, "cor": 1, "sub": 0, "del": 0, "ins": 0},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (scratch / "report.jsonl").write_text("{}\n", encoding="utf-8")
+            payload = {
+                "results": [
+                    {
+                        "dataset": DATASET,
+                        "task": "ASR",
+                        "metric": "wer",
+                        "pipeline_id": "asr.en.wer.x",
+                        "result": {"score": 0.2},
+                        "derived_metrics": {"ser": ser},
+                        "sample_scores": {
+                            "status": "written",
+                            "count": 2,
+                            "transaction_id": "tx",
+                            "snapshot_dir": str(scratch / ".asr_transactions" / "tx"),
+                        },
+                        "artifacts": {
+                            "report": f"metrics/{DATASET}/wer/report.json",
+                            "pipeline_description": f"metrics/{DATASET}/wer/pipeline_description.json",
+                            "sample_report": f"sample_reports/{DATASET}/wer.jsonl",
+                        },
+                    }
+                ]
+            }
+            output.write_text(json.dumps(payload), encoding="utf-8")
+            return None
+
+        with (
+            mock.patch.object(run_agent_eval.run_eval, "_harness_config", return_value=root / "c.yaml"),
+            mock.patch.object(run_agent_eval.run_eval, "_run", side_effect=fake_runner),
+            mock.patch.object(
+                run_agent_eval.run_eval, "_pipeline_ids_for_metrics", return_value=(["asr.en.wer.x"], {DATASET: ["asr.en.wer.x"]})
+            ),
+            mock.patch.object(run_agent_eval.run_eval, "_engine_info", return_value={"engine_root": "/e", "commit": "c"}),
+        ):
+            report = run_agent_eval.run_agent_eval(
+                argparse.Namespace(run_dir=str(run_dir), run_id="run", device="cpu")
+            )
+        self.assertEqual(report["status"], "success")
+        metric = report["datasets"][0]["metrics"][0]
+        self.assertEqual(metric["derived_metrics"]["ser"], ser)
+        batch_dir = Path(report["evaluation_runs_dir"])
+        self.assertTrue((batch_dir / "sample_reports" / DATASET / "wer.jsonl").is_file())
+        self.assertFalse((batch_dir / ".asr_transactions").exists())

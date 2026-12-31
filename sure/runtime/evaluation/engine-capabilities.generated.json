@@ -6,7 +6,7 @@
     "speech_enhancement": "se"
   },
   "engine": {
-    "commit": "3e26591958d508ca5b1b550fd6c5b74082abe741",
+    "commit": "6e3ac5cbbb264634609d473390f36c9ad793eae2",
     "path": "sure/external/sure-evaluation"
   },
   "schema": "sure.engine_capabilities.v1",
@@ -53,6 +53,7 @@
       "metrics": [
         "cer",
         "mer",
+        "rtf",
         "wer"
       ],
       "readiness_requirements": {
@@ -67,7 +68,8 @@
       "ready": true,
       "required_roles": [
         "hyp",
-        "ref"
+        "ref",
+        "timing_jsonl"
       ],
       "routes": [
         {
@@ -813,6 +815,214 @@
           "metric": "cer",
           "optional_roles": [],
           "pipeline_id": "asr.zh.cer.xnorm_zh_v1.wenet_cer_v1",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "rtf_timing_jsonl",
+          "language": "en",
+          "metric": "rtf",
+          "optional_roles": [],
+          "pipeline_id": "asr.en.rtf.streaming_rtf_v1",
+          "required_roles": [
+            "timing_jsonl"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ar",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ar.cer.nemo_norm_ar_tn_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "zh",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.zh.cer.wetext_norm_zh_itn_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "zh",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.zh.cer.aispeech_norm_zh_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_mer",
+          "language": "cs",
+          "metric": "mer",
+          "optional_roles": [],
+          "pipeline_id": "asr.cs.mer.aispeech_norm_cs_v1.wenet_mer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ja",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ja.cer.funasr_itn_ja_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ko",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ko.cer.funasr_itn_ko_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "zh",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.zh.cer.giga_norm_chn_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ja",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ja.cer.giga_norm_jpn_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ko",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ko.cer.giga_norm_kor_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "th",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.th.cer.giga_norm_tha_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ar",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ar.cer.xnorm_ar_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ar",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ar.cer.etc_canonicalization_ar_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ja",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ja.cer.etc_canonicalization_ja_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "zh",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.zh.cer.etc_canonicalization_zh_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ja",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ja.cer.xnorm_ja_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "ko",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.ko.cer.xnorm_ko_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "th",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.th.cer.xnorm_th_v1.wenet_cer_v2",
+          "required_roles": [
+            "hyp",
+            "ref"
+          ]
+        },
+        {
+          "input_contract": "scoring/wenet_cer",
+          "language": "zh",
+          "metric": "cer",
+          "optional_roles": [],
+          "pipeline_id": "asr.zh.cer.xnorm_zh_v1.wenet_cer_v2",
           "required_roles": [
             "hyp",
             "ref"
